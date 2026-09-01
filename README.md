@@ -664,7 +664,7 @@ pip install "mcp\[cli]"
 
 ## Design Document
 
-See [WAVEFORM\_MCP\_DESIGN.md](WAVEFORM_MCP_DESIGN.md) for the full design document, including:
+See [docs/DESIGN.md](docs/DESIGN.md) for the full design document, including:
 
 
 

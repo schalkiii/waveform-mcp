@@ -150,7 +150,7 @@
 
 
 
-1. **核心逻辑与传输层分离**：`waveform_core.py` 不依赖 MCP，可独立测试和复用
+1. **核心逻辑与传输层分离**：`src/waveform_mcp/core.py` 不依赖 MCP，可独立测试和复用
 
 2. **多会话注册表**：MCP Server 维护 `session_id → WaveformSession` 字典，支持同时加载多个波形；无 session\_id 时使用 active session
 
@@ -550,10 +550,10 @@ python debug\_waveform.py --vcd waveform.vcd --cache          # 启用 pickle �
 
 | 测试套件                    | 用例数  | 覆盖范围                                                                                  | 状态     |
 | ----------------------- | ---- | ------------------------------------------------------------------------------------- | ------ |
-| `test_waveform_core.py` | 12+  | 核心库：parse、snapshot、watch、edge、transaction、ASCII、protocol、cache                        | ✅ PASS |
-| `test_mcp_server.py`    | 8    | MCP stdio 通信：initialize、tools/list (25)、load、snapshot、watch、transaction、render、unload | ✅ PASS |
-| `test_e2e_mcp.py`       | 15 步 | 端到端 Agent 工作流：load→search→snapshot→watch→edge→transaction→compare→render→check→unload | ✅ PASS |
-| `test_real_vcd.py`      | 10   | 真实 22MB axi2mem VCD：parse 性能、信号数、搜索、snapshot、transaction、ASCII                        | ✅ PASS |
+| `tests/test_core.py`    | 12+  | 核心库：parse、snapshot、watch、edge、transaction、burst 聚合、AXI write/read 关联、协议检查、时钟分析、活跃度、ASCII、cache | ✅ PASS |
+| `tests/test_server.py`  | 8    | MCP stdio 通信：initialize、tools/list (32)、load、snapshot、watch、transaction、render、unload | ✅ PASS |
+| `tests/test_e2e.py`     | 15 步 | 端到端 Agent 工作流：load→search→snapshot→watch→edge→transaction→compare→render→check→unload | ✅ PASS |
+| `tests/test_real_vcd.py`| 10   | 真实 22MB axi2mem VCD：parse 性能、信号数、搜索、snapshot、transaction、AXI 关联、时钟、ASCII | ✅ PASS |
 
 ### 6.2 真实波形验证
 
@@ -588,9 +588,9 @@ python debug\_waveform.py --vcd waveform.vcd --cache          # 启用 pickle �
 
 
 
-* `mcp dev waveform_mcp.py` 成功启动，web UI 可访问
+* `mcp dev src/waveform_mcp/server.py` 成功启动，web UI 可访问
 
-* 25 个工具全部列出，参数 schema 正确生成
+* 32 个工具全部列出，参数 schema 正确生成
 
 * stdio JSON-RPC 换行分隔格式验证通过
 
