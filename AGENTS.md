@@ -2,6 +2,8 @@
 
 MCP Server that lets AI agents read, analyze, and debug VCD/FSDB waveform files from digital circuit simulations. 17 tools over stdio JSON-RPC: signal search, snapshot, edge detection, AXI valid-ready transaction analysis, ASCII waveform rendering, protocol compliance checking.
 
+Repository: https://github.com/schalkiii/waveform-mcp
+
 ## Run
 
 ```bash
