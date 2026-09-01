@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "waveform-mcp"
+version = "1.1.0"
+description = "MCP Server that lets AI agents read, analyze, and debug VCD/FSDB waveform files from digital circuit simulations."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "schalkiii" }]
+keywords = ["mcp", "vcd", "fsdb", "waveform", "verilog", "digital-circuit", "debug", "axi"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+    "Topic :: Software Development :: Debuggers",
+]
+dependencies = []  # core library (waveform_core.py) uses only Python stdlib
+
+[project.optional-dependencies]
+mcp = ["mcp[cli]>=2.0,<3.0"]
+dev = ["pytest>=7.0"]
+
+[project.urls]
+Homepage = "https://github.com/schalkiii/waveform-mcp"
+Repository = "https://github.com/schalkiii/waveform-mcp"
+Issues = "https://github.com/schalkiii/waveform-mcp/issues"
+
+[project.scripts]
+waveform-mcp = "waveform_mcp:main"
+debug-waveform = "debug_waveform:main"
+
+[tool.setuptools]
+py-modules = ["waveform_core", "waveform_mcp", "debug_waveform"]
+
+[tool.setuptools.package-data]
+waveform_mcp = ["*.md"]

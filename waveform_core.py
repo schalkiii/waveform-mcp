@@ -32,9 +32,13 @@ from typing import List, Dict, Optional, Tuple, Any, Iterator
 # Data classes
 # ---------------------------------------------------------------------------
 
-@dataclass
+@dataclass(slots=True)
 class SignalChange:
-    """A single value change on a signal at a specific time."""
+    """A single value change on a signal at a specific time.
+
+    slots=True removes the per-instance __dict__, cutting memory roughly in
+    half for waveforms with millions of change entries.
+    """
     time: int
     value: str
 
@@ -79,6 +83,66 @@ class ParsedVCD:
 # ---------------------------------------------------------------------------
 # Value conversion utilities
 # ---------------------------------------------------------------------------
+
+# Precompiled patterns (compiling once avoids per-call regex cache lookups on hot paths)
+_BITSELECT_RANGE_RE = re.compile(r'\[\d+:\d+\]$')
+_BITSELECT_INDEX_RE = re.compile(r'\[\d+\]$')
+_PATH_COMPONENT_SPLIT_RE = re.compile(r'[._]')
+_VECTOR_CHANGE_RE = re.compile(r'[bB]([01xXzZ]+)\s+(\S+)')
+_REAL_CHANGE_RE = re.compile(r'[rR]([\d.eE+-]+)\s+(\S+)')
+_TIMESCALE_RE = re.compile(r'(\d+)\s*([a-z]+)')
+
+# Time-unit multipliers to picoseconds (used by coerce_time_to_ps)
+_TIME_UNIT_PS = {
+    "fs": 0.001, "ps": 1, "ns": 1000, "us": 1_000_000,
+    "ms": 1_000_000_000, "s": 1_000_000_000_000,
+}
+_TIME_STR_RE = re.compile(r'^\s*([0-9]*\.?[0-9]+)\s*(fs|ps|ns|us|µs|ms|s)?\s*$', re.IGNORECASE)
+
+# Pickle cache schema version. Bump whenever the on-disk object layout changes
+# (e.g. SignalChange gained __slots__, ParsedVCD fields added/removed) so old
+# caches are automatically invalidated instead of producing corrupt reads.
+CACHE_SCHEMA_VERSION = 2
+
+
+def coerce_time_to_ps(value) -> int:
+    """Accept an int (picoseconds) or a time string like '100ns', '1.5us', '500ps'.
+
+    Bare integers are treated as picoseconds (backward compatible).
+    Bare numbers without a unit are also treated as picoseconds.
+    Returns an integer number of picoseconds.
+    """
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str):
+        m = _TIME_STR_RE.match(value)
+        if not m:
+            raise ValueError(f"Cannot parse time value: {value!r} (use int ps or '100ns'/'1.5us')")
+        num = float(m.group(1))
+        unit = (m.group(2) or "ps").lower()
+        if unit == "µs":
+            unit = "us"
+        return int(num * _TIME_UNIT_PS[unit])
+    raise TypeError(f"time value must be int or str, got {type(value).__name__}")
+
+
+def classify_edge(prev_value: Optional[str], cur_value: str) -> Optional[str]:
+    """Classify a transition between two signal values.
+
+    Rising:  prev in (0, z, x) -> cur == 1
+    Falling: prev == 1          -> cur in (0, z, x)
+    Other transitions (x<->z, vector changes, etc.) return None.
+
+    This is the single source of truth for edge semantics across all tools.
+    """
+    if prev_value is None:
+        return None
+    if prev_value in ('0', 'z', 'x') and cur_value == '1':
+        return "rising"
+    if prev_value == '1' and cur_value in ('0', 'z', 'x'):
+        return "falling"
+    return None
+
 
 def value_to_hex(bin_str: str) -> Optional[str]:
     """Convert binary string to hex string. Returns None if contains x/z."""
@@ -150,7 +214,7 @@ def parse_timescale(ts_str: str) -> Tuple[int, str]:
     """Parse VCD timescale string like '1ns' or '10ps' into (multiplier, unit).
     Returns (numeric_multiplier, normalized_unit).
     """
-    m = re.match(r'(\d+)\s*([a-z]+)', ts_str.strip().lower())
+    m = _TIMESCALE_RE.match(ts_str.strip().lower())
     if not m:
         return 1, "ps"
     mult = int(m.group(1))
@@ -288,21 +352,10 @@ def parse_vcd(filepath: str) -> ParsedVCD:
 
             # --- Value changes: single bit (0/1/x/z + id) ---
             elif line and line[0] in ('0', '1', 'x', 'z', 'X', 'Z'):
-                # Could be "0id" or "1 id" or multi-bit starting with 0/1
-                # Check if it's a vector format: b1010 id
-                if len(line) >= 2 and line[1] in ('0', '1', 'x', 'z', 'X', 'Z', ' '):
-                    # Might be vector or single bit with space
-                    if ' ' in line:
-                        # "0 id" format
-                        val = line[0]
-                        id_code = line[1:].strip()
-                    else:
-                        # "0id" format (no space) — single bit
-                        val = line[0]
-                        id_code = line[1:].strip()
-                else:
-                    val = line[0]
-                    id_code = line[1:].strip()
+                # Both "0id" (no space) and "0 id" (with space) resolve to the
+                # same value/id after stripping, so no branching is needed.
+                val = line[0]
+                id_code = line[1:].strip()
 
                 if id_code and id_code in vcd.id_to_signal:
                     signal_name = vcd.id_to_signal[id_code]
@@ -310,7 +363,7 @@ def parse_vcd(filepath: str) -> ParsedVCD:
 
             # --- Value changes: vector (b/B prefix) ---
             if line.startswith('b') or line.startswith('B'):
-                m = re.match(r'[bB]([01xXzZ]+)\s+(\S+)', line)
+                m = _VECTOR_CHANGE_RE.match(line)
                 if m:
                     value = m.group(1).lower()
                     id_code = m.group(2)
@@ -320,7 +373,7 @@ def parse_vcd(filepath: str) -> ParsedVCD:
 
             # --- Real value changes (r/R prefix) — rare, store as-is ---
             elif line.startswith('r') or line.startswith('R'):
-                m = re.match(r'[rR]([\d.eE+-]+)\s+(\S+)', line)
+                m = _REAL_CHANGE_RE.match(line)
                 if m:
                     value = m.group(1)
                     id_code = m.group(2)
@@ -428,6 +481,14 @@ class WaveformSession:
         self._use_cache = use_cache
         self._fsdb2vcd_path = fsdb2vcd_path
         self._converted_vcd_path: Optional[str] = None
+        # Search acceleration: alias cache (short name -> full path) and a
+        # base-name index built lazily on first search. Reset on every (re)load.
+        self._alias_cache: Dict[str, Optional[str]] = {}
+        self._base_index: Dict[str, List[str]] = {}
+        self._search_indexed: bool = False
+        # User-defined aliases (shortcut -> full signal name). Persist across
+        # reloads of the same session; set via set_alias().
+        self._user_aliases: Dict[str, str] = {}
 
         self._load()
 
@@ -452,14 +513,25 @@ class WaveformSession:
 
     def _load(self) -> None:
         """Load waveform: try cache first, then parse."""
+        # Search index is tied to a specific waveform; reset before (re)load.
+        self._alias_cache = {}
+        self._base_index = {}
+        self._search_indexed = False
+
         # Try cache
         if self._use_cache:
             cache_path = self._cache_path()
             if os.path.exists(cache_path):
                 try:
                     with open(cache_path, 'rb') as f:
-                        self._vcd = pickle.load(f)
-                    return
+                        cached = pickle.load(f)
+                    # Cache format: (schema_version, ParsedVCD). Old caches without
+                    # a version tuple are treated as schema 1 and invalidated.
+                    if isinstance(cached, tuple) and len(cached) == 2 and \
+                       cached[0] == CACHE_SCHEMA_VERSION:
+                        self._vcd = cached[1]
+                        return
+                    # Schema mismatch: fall through to re-parse and overwrite cache
                 except Exception:
                     pass  # Cache corrupted, fall through to parse
 
@@ -481,12 +553,17 @@ class WaveformSession:
                 pass
 
     def save_cache(self) -> str:
-        """Save parsed data to pickle cache. Returns cache path."""
+        """Save parsed data to pickle cache. Returns cache path.
+
+        Cache format: (CACHE_SCHEMA_VERSION, ParsedVCD). Old caches with a
+        different schema are automatically invalidated on load.
+        """
         if self._vcd is None:
             raise RuntimeError("No waveform loaded")
         cache_path = self._cache_path()
         with open(cache_path, 'wb') as f:
-            pickle.dump(self._vcd, f, protocol=pickle.HIGHEST_PROTOCOL)
+            pickle.dump((CACHE_SCHEMA_VERSION, self._vcd), f,
+                        protocol=pickle.HIGHEST_PROTOCOL)
         return cache_path
 
     def clear_cache(self) -> None:
@@ -590,9 +667,25 @@ class WaveformSession:
         """
         last = signal_full.rsplit('.', 1)[-1]
         # Remove bit-select suffix like [31:0], [7:0], [0]
-        last = re.sub(r'\[\d+:\d+\]$', '', last)
-        last = re.sub(r'\[\d+\]$', '', last)
+        last = _BITSELECT_RANGE_RE.sub('', last)
+        last = _BITSELECT_INDEX_RE.sub('', last)
         return last
+
+    def _build_search_index(self) -> None:
+        """Build base-name -> [full paths] index once per loaded waveform.
+
+        Computing every signal's base name up front means repeated searches
+        and resolve_signal calls never re-run rsplit/regex on the full set.
+        """
+        if self._search_indexed:
+            return
+        vcd = self._ensure_loaded()
+        index: Dict[str, List[str]] = {}
+        for sig in vcd.signals:
+            base_lower = self._signal_base_name(sig).lower()
+            index.setdefault(base_lower, []).append(sig)
+        self._base_index = index
+        self._search_indexed = True
 
     def _ranked_search(self, pattern: str) -> List[Tuple[int, int, int, str]]:
         """Search signals and return ranked matches.
@@ -609,43 +702,44 @@ class WaveformSession:
           4: anywhere in path contains pattern (case-insensitive)
         """
         vcd = self._ensure_loaded()
+        self._build_search_index()
         pattern_lower = pattern.lower()
         results = []
 
+        def _entry(rank: int, sig: str) -> Tuple[int, int, int, str]:
+            return (rank, -len(vcd.signals[sig]), len(sig), sig)
+
+        # Rank 0: exact full path (case-sensitive), O(1) dict lookup
+        if pattern in vcd.signals:
+            results.append(_entry(0, pattern))
+
+        # Rank 1: base name exact match (case-insensitive), via prebuilt index
+        for sig in self._base_index.get(pattern_lower, ()):  # type: ignore[arg-type]
+            if sig != pattern:
+                results.append(_entry(1, sig))
+
+        # Rank 2/3/4: scan remaining signals; ranking stays mutually exclusive
         for sig in vcd.signals:
-            base = self._signal_base_name(sig)
-            base_lower = base.lower()
-            change_count = len(vcd.signals[sig])
-            path_len = len(sig)
-
-            # Rank 0: exact full path
             if sig == pattern:
-                results.append((0, -change_count, path_len, sig))
-                continue
-
-            # Rank 1: base name exact match (case-insensitive)
+                continue  # already classified as rank 0
+            base_lower = self._signal_base_name(sig).lower()
             if base_lower == pattern_lower:
-                results.append((1, -change_count, path_len, sig))
-                continue
+                continue  # already classified as rank 1
 
-            # Rank 2: base name suffix match
-            #   - base name ends with pattern (e.g. pattern='valid', base='s1_valid')
-            #   - base name starts with pattern followed by [ (bit-select) — already stripped
-            #   - base name contains pattern as a suffix with _ separator
-            if base_lower.endswith('_' + pattern_lower) or base_lower == pattern_lower:
-                results.append((2, -change_count, path_len, sig))
+            # Rank 2: base name ends with _pattern (e.g. pattern='valid', base='s1_valid')
+            if base_lower.endswith('_' + pattern_lower):
+                results.append(_entry(2, sig))
                 continue
 
             # Rank 3: pattern appears as a whole component in path
-            # Split path by . and _, check if any component == pattern
-            path_components = re.split(r'[._]', sig.lower())
+            path_components = _PATH_COMPONENT_SPLIT_RE.split(sig.lower())
             if pattern_lower in path_components:
-                results.append((3, -change_count, path_len, sig))
+                results.append(_entry(3, sig))
                 continue
 
             # Rank 4: anywhere in path (case-insensitive substring)
             if pattern_lower in sig.lower():
-                results.append((4, -change_count, path_len, sig))
+                results.append(_entry(4, sig))
                 continue
 
         results.sort(key=lambda x: (x[0], x[1], x[2]))
@@ -720,26 +814,68 @@ class WaveformSession:
 
         Returns the best match or None.
         """
+        # User-defined aliases take highest priority (set via set_alias)
+        if name in self._user_aliases:
+            return self._user_aliases[name]
+        # Session-level alias cache: a name resolves to the same full path for
+        # the lifetime of one loaded waveform, so only run ranked search once.
+        if name in self._alias_cache:
+            return self._alias_cache[name]
         ranked = self._ranked_search(name)
-        if ranked:
-            return ranked[0][3]
-        return None
+        resolved = ranked[0][3] if ranked else None
+        self._alias_cache[name] = resolved
+        return resolved
+
+    def set_alias(self, alias: str, signal_name: str) -> Dict[str, Any]:
+        """Define a user alias (shortcut) for a full signal name.
+
+        After setting, the alias can be used anywhere a signal name is expected
+        (snapshot, watch, render, find_transactions, etc.). Useful for long
+        hierarchical paths like 'tb.dut.u_memory.wdata[31:0]' -> 'wdata'.
+
+        Args:
+            alias: Short name to use as alias
+            signal_name: Full or resolvable signal name to alias
+
+        Returns:
+            {alias, resolved_full_name, success}
+        """
+        full = self.resolve_signal(signal_name)
+        if full is None:
+            return {"alias": alias, "success": False, "error": f"signal '{signal_name}' not found"}
+        self._user_aliases[alias] = full
+        # Invalidate alias cache entry for this alias so it picks up the new mapping
+        self._alias_cache.pop(alias, None)
+        return {"alias": alias, "resolved_full_name": full, "success": True}
+
+    def list_aliases(self) -> Dict[str, str]:
+        """Return all user-defined aliases as {alias: full_signal_name}."""
+        return dict(self._user_aliases)
+
+    def remove_alias(self, alias: str) -> Dict[str, Any]:
+        """Remove a user-defined alias. Returns {alias, removed}."""
+        if alias in self._user_aliases:
+            del self._user_aliases[alias]
+            self._alias_cache.pop(alias, None)
+            return {"alias": alias, "removed": True}
+        return {"alias": alias, "removed": False}
 
     # ------------------------------------------------------------------
     # Time queries
     # ------------------------------------------------------------------
 
-    def snapshot(self, time_ps: int, signals: List[str]) -> Dict[str, Any]:
+    def snapshot(self, time_ps, signals: List[str]) -> Dict[str, Any]:
         """Get signal values at a specific time point.
 
         Args:
-            time_ps: Time in picoseconds
+            time_ps: Time in picoseconds (int), or a time string like '100ns'/'1.5us'.
             signals: List of signal names (short names auto-resolved)
 
         Returns:
             {time_ps, time_ns, signals: {name: {bin, hex, dec}}}
         """
         vcd = self._ensure_loaded()
+        target_time = coerce_time_to_ps(time_ps)
         result = {}
 
         for name in signals:
@@ -747,34 +883,39 @@ class WaveformSession:
             if full is None:
                 result[name] = {"error": f"signal '{name}' not found"}
                 continue
-            val = binary_search_value(vcd.signals[full], time_ps)
+            val = binary_search_value(vcd.signals[full], target_time)
             width = vcd.signal_widths.get(full, len(val) if val else 0)
             result[name] = format_signal_value(val, width)
 
         return {
-            "time_ps": time_ps,
-            "time_ns": time_ps / 1000.0,
+            "time_ps": target_time,
+            "time_ns": target_time / 1000.0,
             "signals": result,
         }
 
     def watch_signals(self, signals: List[str], trigger: Optional[str] = None,
-                      time_window: Optional[List[int]] = None,
-                      max_events: int = 10) -> List[Dict[str, Any]]:
+                      time_window=None,
+                      max_events: int = 10,
+                      trigger_on: str = "first") -> List[Dict[str, Any]]:
         """Track signal values over time, with optional trigger and time window.
 
         Modes:
           - trigger specified: report on rising edge of trigger signal
-          - no trigger, no time_window: report on every change of first signal
+          - no trigger, trigger_on="first" (default): report on every change of first signal
+          - no trigger, trigger_on="any": report when ANY watched signal changes
           - time_window specified: report all changes within [start, end]
 
         Args:
             signals: Signal names to watch
             trigger: Trigger signal name (rising edge)
-            time_window: [start_ps, end_ps] time range
+            time_window: [start, end] time range; each may be int (ps) or '100ns'/'1.5us'
             max_events: Maximum number of events to return
+            trigger_on: "first" (default, only first signal's changes trigger events) or
+                        "any" (any watched signal changing triggers an event). Ignored if
+                        a trigger signal is specified.
 
         Returns:
-            List of {time_ps, time_ns, signals: {name: {bin, hex, dec}}}
+            List of {time_ps, time_ns, signals: {name: {bin, hex, dec}}, triggered_by}
         """
         vcd = self._ensure_loaded()
 
@@ -793,61 +934,95 @@ class WaveformSession:
         if trigger and not trigger_full:
             raise ValueError(f"trigger signal '{trigger}' not found")
 
-        source_signal = trigger_full if trigger_full else list(resolved.values())[0]
-        if source_signal not in vcd.signals:
-            return []
+        tw_start = coerce_time_to_ps(time_window[0]) if time_window else None
+        tw_end = coerce_time_to_ps(time_window[1]) if time_window and len(time_window) > 1 else None
 
-        changes = vcd.signals[source_signal]
+        def _collect(at_time: int, triggered_by: Optional[str] = None) -> Dict[str, Any]:
+            watch_vals = {}
+            for short_name, full_path in resolved.items():
+                val = binary_search_value(vcd.signals[full_path], at_time)
+                width = vcd.signal_widths.get(full_path, len(val) if val else 0)
+                watch_vals[short_name] = format_signal_value(val, width)
+            evt = {
+                "time_ps": at_time,
+                "time_ns": at_time / 1000.0,
+                "signals": watch_vals,
+            }
+            if triggered_by is not None:
+                evt["triggered_by"] = triggered_by
+            return evt
+
         events = []
-        prev_val = None
 
-        tw_start = time_window[0] if time_window else None
-        tw_end = time_window[1] if time_window else None
-
-        for change in changes:
-            # Time window filter
-            if tw_start is not None and change.time < tw_start:
-                prev_val = change.value
-                continue
-            if tw_end is not None and change.time > tw_end:
-                break
-
-            # Edge detection
-            if trigger_full:
-                # Only rising edge (0 -> 1)
-                if not (prev_val is not None and prev_val == '0' and change.value == '1'):
+        if trigger_full:
+            # Trigger mode: rising edge of trigger signal
+            if trigger_full not in vcd.signals:
+                return []
+            changes = vcd.signals[trigger_full]
+            prev_val = None
+            for change in changes:
+                if tw_start is not None and change.time < tw_start:
                     prev_val = change.value
                     continue
-            else:
-                # Every change (skip first to establish baseline)
+                if tw_end is not None and change.time > tw_end:
+                    break
+                if classify_edge(prev_val, change.value) == "rising":
+                    events.append(_collect(change.time, triggered_by=trigger))
+                prev_val = change.value
+
+        elif trigger_on == "any":
+            # Any-signal mode: merge change timestamps from all watched signals
+            all_times = set()
+            for full_path in resolved.values():
+                if full_path in vcd.signals:
+                    for c in vcd.signals[full_path]:
+                        if (tw_start is None or c.time >= tw_start) and \
+                           (tw_end is None or c.time <= tw_end):
+                            all_times.add(c.time)
+            # Skip the first timestamp (baseline establishment)
+            sorted_times = sorted(all_times)
+            if sorted_times:
+                sorted_times = sorted_times[1:]
+            for t in sorted_times:
+                # Determine which signal(s) changed at this time
+                changed = []
+                for short_name, full_path in resolved.items():
+                    if full_path in vcd.signals:
+                        for c in vcd.signals[full_path]:
+                            if c.time == t:
+                                changed.append(short_name)
+                                break
+                events.append(_collect(t, triggered_by=",".join(changed) if changed else "any"))
+
+        else:
+            # First-signal mode (default): every change of first signal
+            source_signal = list(resolved.values())[0]
+            if source_signal not in vcd.signals:
+                return []
+            changes = vcd.signals[source_signal]
+            prev_val = None
+            first_name = list(resolved.keys())[0]
+            for change in changes:
+                if tw_start is not None and change.time < tw_start:
+                    prev_val = change.value
+                    continue
+                if tw_end is not None and change.time > tw_end:
+                    break
                 if prev_val is None:
                     prev_val = change.value
                     continue
-
-            # Collect all watch signal values at this time
-            watch_vals = {}
-            for short_name, full_path in resolved.items():
-                val = binary_search_value(vcd.signals[full_path], change.time)
-                width = vcd.signal_widths.get(full_path, len(val) if val else 0)
-                watch_vals[short_name] = format_signal_value(val, width)
-
-            events.append({
-                "time_ps": change.time,
-                "time_ns": change.time / 1000.0,
-                "signals": watch_vals,
-            })
-
-            prev_val = change.value
+                events.append(_collect(change.time, triggered_by=first_name))
+                prev_val = change.value
 
         return events[-max_events:]
 
-    def next_edge(self, signal: str, from_time: int,
+    def next_edge(self, signal: str, from_time,
                   edge: str = "rising") -> Optional[Dict[str, Any]]:
         """Find the next edge (rising/falling) of a signal after from_time.
 
         Args:
             signal: Signal name
-            from_time: Start searching from this time (ps)
+            from_time: Start searching from this time (int ps, or '100ns'/'1.5us')
             edge: "rising" (0->1), "falling" (1->0), or "both"
 
         Returns:
@@ -857,6 +1032,7 @@ class WaveformSession:
         full = self.resolve_signal(signal)
         if full is None:
             raise ValueError(f"signal '{signal}' not found")
+        from_time = coerce_time_to_ps(from_time)
 
         changes = vcd.signals[full]
         prev_val = None
@@ -867,16 +1043,12 @@ class WaveformSession:
                 continue
 
             if prev_val is not None:
-                is_rising = prev_val in ('0', 'z', 'x') and change.value == '1'
-                is_falling = prev_val == '1' and change.value in ('0', 'z', 'x')
-
-                if (edge == "rising" and is_rising) or \
-                   (edge == "falling" and is_falling) or \
-                   (edge == "both" and (is_rising or is_falling)):
+                edge_type = classify_edge(prev_val, change.value)
+                if edge_type and (edge == "both" or edge == edge_type):
                     return {
                         "time_ps": change.time,
                         "time_ns": change.time / 1000.0,
-                        "edge": "rising" if is_rising else "falling",
+                        "edge": edge_type,
                         "from_value": prev_val,
                         "to_value": change.value,
                     }
@@ -885,16 +1057,18 @@ class WaveformSession:
 
         return None
 
-    def prev_edge(self, signal: str, from_time: int,
+    def prev_edge(self, signal: str, from_time,
                   edge: str = "rising") -> Optional[Dict[str, Any]]:
         """Find the previous edge (rising/falling) of a signal before from_time.
 
+        from_time may be int (ps) or a time string like '100ns'/'1.5us'.
         Returns {time_ps, time_ns, edge, from_value, to_value} or None.
         """
         vcd = self._ensure_loaded()
         full = self.resolve_signal(signal)
         if full is None:
             raise ValueError(f"signal '{signal}' not found")
+        from_time = coerce_time_to_ps(from_time)
 
         changes = vcd.signals[full]
         result = None
@@ -905,16 +1079,12 @@ class WaveformSession:
                 break
 
             if prev_val is not None:
-                is_rising = prev_val in ('0', 'z', 'x') and change.value == '1'
-                is_falling = prev_val == '1' and change.value in ('0', 'z', 'x')
-
-                if (edge == "rising" and is_rising) or \
-                   (edge == "falling" and is_falling) or \
-                   (edge == "both" and (is_rising or is_falling)):
+                edge_type = classify_edge(prev_val, change.value)
+                if edge_type and (edge == "both" or edge == edge_type):
                     result = {
                         "time_ps": change.time,
                         "time_ns": change.time / 1000.0,
-                        "edge": "rising" if is_rising else "falling",
+                        "edge": edge_type,
                         "from_value": prev_val,
                         "to_value": change.value,
                     }
@@ -940,16 +1110,12 @@ class WaveformSession:
 
         for change in changes:
             if prev_val is not None:
-                is_rising = prev_val in ('0', 'z', 'x') and change.value == '1'
-                is_falling = prev_val == '1' and change.value in ('0', 'z', 'x')
-
-                if (edge == "rising" and is_rising) or \
-                   (edge == "falling" and is_falling) or \
-                   (edge == "both" and (is_rising or is_falling)):
+                edge_type = classify_edge(prev_val, change.value)
+                if edge_type and (edge == "both" or edge == edge_type):
                     edges.append({
                         "time_ps": change.time,
                         "time_ns": change.time / 1000.0,
-                        "edge": "rising" if is_rising else "falling",
+                        "edge": edge_type,
                         "from_value": prev_val,
                         "to_value": change.value,
                     })
@@ -969,12 +1135,16 @@ class WaveformSession:
                           max_n: int = 10) -> List[Dict[str, Any]]:
         """Find valid-ready transactions and extract data values.
 
-        A transaction starts when valid rises (0->1) and ends when:
-          - ready is high at the same time (combinational ready), or
-          - ready rises while valid is high (registered ready), or
-          - valid falls (timeout/incomplete, if no ready)
+        A transaction starts when valid rises (non-1 -> 1) and ends at the
+        earliest of:
+          - ready already high at valid assertion (combinational ready),
+          - ready rises while valid is held high (registered ready),
+          - valid falls without ready ever going high (incomplete).
 
-        If no ready_signal, each valid high pulse is one transaction.
+        The handshake time is the moment valid & ready are both 1, not the
+        moment valid falls — this matters for registered-ready backpressure.
+
+        If no ready_signal, each valid high pulse is one complete transaction.
 
         Args:
             valid_signal: Name of valid signal
@@ -993,8 +1163,9 @@ class WaveformSession:
             raise ValueError(f"valid signal '{valid_signal}' not found")
 
         ready_full = self.resolve_signal(ready_signal) if ready_signal else None
+        ready_changes = vcd.signals[ready_full] if ready_full else None
 
-        # Resolve data signals
+        # Resolve data signals once
         resolved_data = {}
         for name in data_signals:
             full = self.resolve_signal(name)
@@ -1005,88 +1176,315 @@ class WaveformSession:
         transactions = []
         in_transaction = False
         tx_start = 0
-        tx_data = {}
+        tx_data: Dict[str, Dict[str, str]] = {}
+        ready_idx = 0  # monotonic pointer into ready_changes across transactions
+
+        def _capture_data(at_time: int) -> Dict[str, Dict[str, str]]:
+            out = {}
+            for short_name, full_path in resolved_data.items():
+                val = binary_search_value(vcd.signals[full_path], at_time)
+                width = vcd.signal_widths.get(full_path, len(val) if val else 0)
+                out[short_name] = format_signal_value(val, width)
+            return out
+
+        def _append(start: int, end: int, data: Dict[str, Dict[str, str]], complete: bool) -> None:
+            transactions.append({
+                "index": len(transactions),
+                "start_time_ps": start,
+                "start_time_ns": start / 1000.0,
+                "end_time_ps": end,
+                "end_time_ns": end / 1000.0,
+                "duration_ps": end - start,
+                "duration_ns": (end - start) / 1000.0,
+                "data": data,
+                "complete": complete,
+            })
+
+        def _first_ready_high(after_time: int, before_time: int) -> Optional[int]:
+            """Earliest time in [after_time, before_time] at which ready is 1.
+
+            Advances the shared ready_idx pointer past the scanned window so
+            subsequent transactions do not rescan the same ready changes.
+            """
+            nonlocal ready_idx
+            if ready_changes is None:
+                return None
+            # Advance pointer to first ready change at or after after_time
+            while ready_idx < len(ready_changes) and ready_changes[ready_idx].time < after_time:
+                ready_idx += 1
+            # If ready is already 1 at after_time (value held from before), handshake at after_time
+            if binary_search_value(ready_changes, after_time) == '1':
+                return after_time
+            # Otherwise scan forward for the first change to '1' within the window
+            j = ready_idx
+            while j < len(ready_changes) and ready_changes[j].time <= before_time:
+                if ready_changes[j].value == '1':
+                    ready_idx = j
+                    return ready_changes[j].time
+                j += 1
+            ready_idx = j
+            return None
 
         for i, change in enumerate(valid_changes):
             if not in_transaction:
-                # Look for rising edge (0 -> 1)
-                if change.value == '1':
-                    # Check previous value was 0 (or x/z treated as non-1)
-                    if i == 0 or valid_changes[i-1].value != '1':
-                        in_transaction = True
-                        tx_start = change.time
-
-                        # Capture data values at transaction start
-                        tx_data = {}
-                        for short_name, full_path in resolved_data.items():
-                            val = binary_search_value(vcd.signals[full_path], tx_start)
-                            width = vcd.signal_widths.get(full_path, len(val) if val else 0)
-                            tx_data[short_name] = format_signal_value(val, width)
+                # Rising edge of valid (non-1 -> 1)
+                if change.value == '1' and (i == 0 or valid_changes[i - 1].value != '1'):
+                    in_transaction = True
+                    tx_start = change.time
+                    tx_data = _capture_data(tx_start)
+                    # Combinational ready: ready already high at valid assertion
+                    rh = _first_ready_high(tx_start, tx_start)
+                    if rh is not None:
+                        _append(tx_start, rh, tx_data, True)
+                        in_transaction = False
+                        if len(transactions) >= max_n:
+                            break
             else:
-                # In transaction: look for valid falling or ready assertion
                 if change.value != '1':
-                    # Valid fell — transaction ends
-                    end_time = change.time
-                    complete = True
-
-                    # If ready exists, check if ready was ever high during transaction
-                    if ready_full:
-                        ready_val = binary_search_value(vcd.signals[ready_full], end_time - 1)
-                        complete = (ready_val == '1')
-
-                    transactions.append({
-                        "index": len(transactions),
-                        "start_time_ps": tx_start,
-                        "start_time_ns": tx_start / 1000.0,
-                        "end_time_ps": end_time,
-                        "end_time_ns": end_time / 1000.0,
-                        "duration_ps": end_time - tx_start,
-                        "duration_ns": (end_time - tx_start) / 1000.0,
-                        "data": tx_data,
-                        "complete": complete,
-                    })
+                    # Valid fell: handshake completed at earliest ready-high in window,
+                    # otherwise transaction is incomplete and ends when valid falls.
+                    fall_time = change.time
+                    rh = _first_ready_high(tx_start, fall_time)
+                    if rh is not None:
+                        _append(tx_start, rh, tx_data, True)
+                    elif ready_changes is None:
+                        # No ready signal: every valid pulse is a complete transaction
+                        _append(tx_start, fall_time, tx_data, True)
+                    else:
+                        _append(tx_start, fall_time, tx_data, False)
                     in_transaction = False
-
                     if len(transactions) >= max_n:
                         break
-                elif ready_full:
-                    # Check if ready rose at this exact time while valid is high
-                    ready_val_at = binary_search_value(vcd.signals[ready_full], change.time)
-                    if ready_val_at == '1':
-                        # Ready asserted — transaction completes at this time
-                        end_time = change.time
-                        transactions.append({
-                            "index": len(transactions),
-                            "start_time_ps": tx_start,
-                            "start_time_ns": tx_start / 1000.0,
-                            "end_time_ps": end_time,
-                            "end_time_ns": end_time / 1000.0,
-                            "duration_ps": end_time - tx_start,
-                            "duration_ns": (end_time - tx_start) / 1000.0,
-                            "data": tx_data,
-                            "complete": True,
-                        })
+                elif ready_changes is not None:
+                    # valid change to '1' while in transaction (x/z -> 1): handshake
+                    # may have happened at this exact time if ready is also high.
+                    if binary_search_value(ready_changes, change.time) == '1':
+                        _append(tx_start, change.time, tx_data, True)
                         in_transaction = False
-
                         if len(transactions) >= max_n:
                             break
 
-        # Handle transaction still in progress at end of simulation
+        # Transaction still in progress at end of simulation
         if in_transaction:
-            end_time = vcd.max_time
-            transactions.append({
-                "index": len(transactions),
-                "start_time_ps": tx_start,
-                "start_time_ns": tx_start / 1000.0,
-                "end_time_ps": end_time,
-                "end_time_ns": end_time / 1000.0,
-                "duration_ps": end_time - tx_start,
-                "duration_ns": (end_time - tx_start) / 1000.0,
-                "data": tx_data,
-                "complete": False,
-            })
+            rh = _first_ready_high(tx_start, vcd.max_time)
+            if rh is not None:
+                _append(tx_start, rh, tx_data, True)
+            else:
+                _append(tx_start, vcd.max_time, tx_data, False)
 
         return transactions
+
+    # ------------------------------------------------------------------
+    # AXI channel analysis, burst aggregation, transaction statistics
+    # ------------------------------------------------------------------
+
+    # Standard AXI signal roles per channel prefix. Signals not present in
+    # the waveform are simply skipped.
+    _AXI_SIGNAL_ROLES = {
+        "aw": ["valid", "ready", "addr", "id", "len", "size", "burst", "prot"],
+        "w":  ["valid", "ready", "data", "strb", "last"],
+        "b":  ["valid", "ready", "id", "resp"],
+        "ar": ["valid", "ready", "addr", "id", "len", "size", "burst", "prot"],
+        "r":  ["valid", "ready", "data", "id", "last", "resp"],
+    }
+
+    def _find_axi_signals(self, prefix: str) -> Dict[str, str]:
+        """Map AXI signal roles to full signal names for a channel prefix.
+
+        Searches for signals whose base name (last path component) starts with
+        the prefix, e.g. prefix='w' matches 'tb.dut.wvalid', 'wdata[31:0]'.
+        Returns {role: full_name} for every role found.
+        """
+        roles = self._AXI_SIGNAL_ROLES.get(prefix.lower(), [])
+        found = {}
+        for role in roles:
+            candidate = f"{prefix.lower()}{role}"
+            full = self.resolve_signal(candidate)
+            if full:
+                found[role] = full
+        return found
+
+    def analyze_axi_channel(self, channel_prefix: str, max_n: int = 100) -> Dict[str, Any]:
+        """One-call AXI channel analysis: find signals, extract transactions,
+        aggregate bursts (W channel), and compute statistics.
+
+        Args:
+            channel_prefix: AXI channel prefix — 'aw', 'w', 'b', 'ar', or 'r'
+            max_n: Maximum transactions to extract
+
+        Returns:
+            {channel, signals_found, transactions, bursts?, stats}
+        """
+        prefix = channel_prefix.lower()
+        if prefix not in self._AXI_SIGNAL_ROLES:
+            raise ValueError(f"Unknown AXI channel '{channel_prefix}'. Use aw/w/b/ar/r.")
+
+        sig_map = self._find_axi_signals(prefix)
+        result: Dict[str, Any] = {
+            "channel": prefix,
+            "signals_found": sig_map,
+        }
+
+        if "valid" not in sig_map:
+            result["error"] = f"No {prefix}valid signal found — cannot extract transactions"
+            result["transactions"] = []
+            result["stats"] = {"count": 0}
+            return result
+
+        # Data signals to capture: everything except valid/ready
+        data_roles = [r for r in sig_map if r not in ("valid", "ready")]
+        data_signals = [sig_map[r] for r in data_roles]
+        # Use short role names as keys in transaction data for readability
+        role_by_full = {sig_map[r]: r for r in data_roles}
+
+        ready = sig_map.get("ready")
+        raw_txs = self.find_transactions(
+            sig_map["valid"], data_signals, ready_signal=ready, max_n=max_n
+        )
+
+        # Rename data keys from full path to role name
+        transactions = []
+        for tx in raw_txs:
+            renamed_data = {}
+            for full_path, val in tx["data"].items():
+                key = role_by_full.get(full_path, full_path)
+                renamed_data[key] = val
+            tx_copy = dict(tx)
+            tx_copy["data"] = renamed_data
+            transactions.append(tx_copy)
+
+        result["transactions"] = transactions
+
+        # Burst aggregation for W channel (group beats by wlast)
+        if prefix == "w" and transactions:
+            result["bursts"] = self.aggregate_bursts(transactions)
+
+        # Statistics
+        bytes_field = "strb" if "strb" in sig_map else None
+        result["stats"] = self.transaction_stats(transactions, bytes_field=bytes_field)
+
+        return result
+
+    def aggregate_bursts(self, w_transactions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Aggregate W-channel beats into bursts, grouped by wlast.
+
+        A burst starts at the first beat after a wlast=1 beat (or at the first
+        beat overall) and ends at the beat where wlast=1. Beats with no wlast
+        field, or trailing beats without wlast=1, form a final incomplete burst.
+
+        Args:
+            w_transactions: Transaction list from find_transactions (W channel),
+                            each with data containing 'last' and optionally 'strb'.
+
+        Returns:
+            List of burst dicts: {index, start_time, end_time, beat_count,
+                                  complete, bytes, data_values, first_strb}
+        """
+        bursts = []
+        current_beats = []
+
+        def _flush(beats: List[Dict], complete: bool) -> None:
+            if not beats:
+                return
+            beat_count = len(beats)
+            total_bytes = 0
+            data_values = []
+            first_strb = None
+            for b in beats:
+                d = b.get("data", {})
+                if "strb" in d and d["strb"].get("bin"):
+                    total_bytes += d["strb"]["bin"].count('1')
+                if "data" in d:
+                    data_values.append(d["data"].get("hex", d["data"].get("bin", "?")))
+                if first_strb is None and "strb" in d:
+                    first_strb = d["strb"].get("hex", d["strb"].get("bin", "?"))
+            bursts.append({
+                "index": len(bursts),
+                "start_time_ps": beats[0]["start_time_ps"],
+                "start_time_ns": beats[0]["start_time_ns"],
+                "end_time_ps": beats[-1]["end_time_ps"],
+                "end_time_ns": beats[-1]["end_time_ns"],
+                "duration_ps": beats[-1]["end_time_ps"] - beats[0]["start_time_ps"],
+                "duration_ns": (beats[-1]["end_time_ps"] - beats[0]["start_time_ps"]) / 1000.0,
+                "beat_count": beat_count,
+                "complete": complete,
+                "bytes": total_bytes,
+                "data_values": data_values,
+                "first_strb": first_strb,
+            })
+
+        for tx in w_transactions:
+            current_beats.append(tx)
+            last_val = tx.get("data", {}).get("last", {}).get("bin", "")
+            if last_val == "1":
+                _flush(current_beats, complete=True)
+                current_beats = []
+        # Trailing beats without wlast=1 form an incomplete burst
+        _flush(current_beats, complete=False)
+
+        return bursts
+
+    def transaction_stats(self, transactions: List[Dict[str, Any]],
+                          bytes_field: Optional[str] = None) -> Dict[str, Any]:
+        """Compute cross-transaction statistics: counts, durations, gaps, throughput.
+
+        Args:
+            transactions: Transaction list from find_transactions or analyze_axi_channel
+            bytes_field: Name of data field containing byte-enable (e.g. 'strb') for
+                          throughput calculation. If None, throughput is omitted.
+
+        Returns:
+            {count, complete_count, incomplete_count, duration_{min,avg,max}_ns,
+             gap_{min,avg,max}_ns, total_time_ns, total_bytes, throughput_mbps}
+        """
+        if not transactions:
+            return {"count": 0}
+
+        count = len(transactions)
+        complete_count = sum(1 for t in transactions if t.get("complete"))
+        incomplete_count = count - complete_count
+
+        durations = [t["duration_ps"] for t in transactions]
+        dur_ns = [d / 1000.0 for d in durations]
+
+        # Gaps: start of current - end of previous (only for consecutive complete txs)
+        gaps = []
+        for i in range(1, count):
+            gap = transactions[i]["start_time_ps"] - transactions[i - 1]["end_time_ps"]
+            if gap >= 0:
+                gaps.append(gap / 1000.0)
+
+        total_time = transactions[-1]["end_time_ps"] - transactions[0]["start_time_ps"]
+
+        stats: Dict[str, Any] = {
+            "count": count,
+            "complete_count": complete_count,
+            "incomplete_count": incomplete_count,
+            "duration_min_ns": min(dur_ns),
+            "duration_avg_ns": sum(dur_ns) / len(dur_ns),
+            "duration_max_ns": max(dur_ns),
+            "total_time_ns": total_time / 1000.0,
+        }
+
+        if gaps:
+            stats["gap_min_ns"] = min(gaps)
+            stats["gap_avg_ns"] = sum(gaps) / len(gaps)
+            stats["gap_max_ns"] = max(gaps)
+
+        # Throughput from byte-enable field
+        if bytes_field:
+            total_bytes = 0
+            for t in transactions:
+                bf = t.get("data", {}).get(bytes_field, {})
+                bv = bf.get("bin", "")
+                if bv:
+                    total_bytes += bv.count('1')
+            stats["total_bytes"] = total_bytes
+            if total_time > 0:
+                # bytes / ps -> Mbps (1 byte = 8 bits, 1 ps = 1e-12 s)
+                stats["throughput_mbps"] = (total_bytes * 8) / (total_time * 1e-12) / 1e6
+
+        return stats
 
     def compare_transaction_fields(self, transactions: List[Dict[str, Any]],
                                    expected_field: str,
@@ -1128,8 +1526,8 @@ class WaveformSession:
     # ASCII waveform rendering
     # ------------------------------------------------------------------
 
-    def render_ascii(self, signals: List[str], time_start: int,
-                     time_end: int, width: int = 80) -> str:
+    def render_ascii(self, signals: List[str], time_start,
+                     time_end, width: int = 80) -> str:
         """Render ASCII waveform diagram for given signals and time range.
 
         Single-bit signals:  ___/‾‾‾\\___ style
@@ -1137,14 +1535,16 @@ class WaveformSession:
 
         Args:
             signals: List of signal names
-            time_start: Start time (ps)
-            time_end: End time (ps)
+            time_start: Start time (int ps, or '100ns'/'1.5us')
+            time_end: End time (int ps, or '100ns'/'1.5us')
             width: Character width of the waveform (default 80)
 
         Returns:
             Multi-line string with ASCII waveform
         """
         vcd = self._ensure_loaded()
+        time_start = coerce_time_to_ps(time_start)
+        time_end = coerce_time_to_ps(time_end)
 
         if time_end <= time_start:
             return "Error: time_end must be greater than time_start"
@@ -1177,29 +1577,43 @@ class WaveformSession:
         return '\n'.join(lines)
 
     def _render_time_scale(self, start: int, end: int, width: int) -> str:
-        """Render time scale markers."""
+        """Render time scale markers with collision avoidance and right boundary.
+
+        Ensures adjacent tick labels are distinct (avoids duplicate rounded
+        labels like "0.5ns" appearing twice) and that the end time is always
+        labelled on the right boundary, even if it requires left-shifting.
+        """
         duration = end - start
-        # Choose reasonable tick spacing
         tick_count = min(5, width // 15)
         if tick_count < 2:
             tick_count = 2
 
         total_width = 20 + width
-        scale_line = [" "] * total_width  # Use list for mutable insertion
+        scale_line = [" "] * total_width
 
-        for i in range(tick_count + 1):
-            t = start + (duration * i // tick_count)
-            t_ns = t / 1000.0
-            # Choose compact format: ns for <1000ns, us for >=1000ns
+        def _format_label(t_ns: float) -> str:
             if t_ns >= 1000:
-                label = f"{t_ns/1000:.1f}us"
+                return f"{t_ns / 1000:.1f}us"
             elif t_ns >= 100:
-                label = f"{t_ns:.0f}ns"
+                return f"{t_ns:.0f}ns"
             else:
-                label = f"{t_ns:.1f}ns"
+                return f"{t_ns:.1f}ns"
 
-            pos = 20 + (width * i // tick_count)
-            # Insert label if it fits
+        last_label = None
+        for i in range(tick_count + 1):
+            t = start + duration * i // tick_count
+            label = _format_label(t / 1000.0)
+            # Collision avoidance: skip if this label duplicates the previous one
+            if label == last_label:
+                continue
+            last_label = label
+
+            pos = 20 + width * i // tick_count
+            # For the last tick (right boundary), left-shift if label would overflow
+            if i == tick_count and pos + len(label) > total_width:
+                pos = total_width - len(label)
+                if pos < 20:
+                    pos = 20
             if pos + len(label) <= total_width:
                 for j, ch in enumerate(label):
                     scale_line[pos + j] = ch
@@ -1208,24 +1622,28 @@ class WaveformSession:
 
     def _render_single_bit(self, full_name: str, changes: List[SignalChange],
                             start: int, end: int, width: int) -> str:
-        """Render single-bit signal as ___/‾‾‾\\___ waveform."""
-        # Get initial value at start time
-        initial_val = binary_search_value(changes, start)
-        if initial_val is None:
-            initial_val = 'x'
+        """Render single-bit signal as ___/‾‾‾\\___ waveform.
 
-        # Build waveform character by character
+        Uses a single forward pointer over changes instead of per-column binary
+        search, reducing complexity from O(width * log n) to O(width + n).
+        """
+        import bisect
+        # Find the first change at or after start; pointer starts just before it
+        idx = bisect.bisect_left(changes, start, key=lambda c: c.time)
+        initial_val = changes[idx - 1].value if idx > 0 else 'x'
+
         wave = []
         prev_val = initial_val
+        duration = end - start
 
         for col in range(width):
-            t = start + (end - start) * col // width
-            val = binary_search_value(changes, t)
-            if val is None:
-                val = 'x'
+            t = start + duration * col // width
+            # Advance pointer past all changes at or before this column's time
+            while idx < len(changes) and changes[idx].time <= t:
+                idx += 1
+            val = changes[idx - 1].value if idx > 0 else 'x'
 
             if val == prev_val:
-                # Same value: draw flat line
                 if val == '1':
                     wave.append('‾')
                 elif val == '0':
@@ -1233,7 +1651,6 @@ class WaveformSession:
                 else:
                     wave.append('x')
             else:
-                # Value changed: draw edge
                 if prev_val == '0' and val == '1':
                     wave.append('/')
                 elif prev_val == '1' and val == '0':
@@ -1247,15 +1664,24 @@ class WaveformSession:
 
     def _render_multi_bit(self, full_name: str, changes: List[SignalChange],
                           start: int, end: int, width: int) -> str:
-        """Render multi-bit signal bus with value labels at change points."""
-        initial_val = binary_search_value(changes, start)
+        """Render multi-bit signal bus with value labels at change points.
+
+        Uses a single forward pointer over changes (linear scan) instead of
+        per-column binary search.
+        """
+        import bisect
+        idx = bisect.bisect_left(changes, start, key=lambda c: c.time)
+        initial_val = changes[idx - 1].value if idx > 0 else None
         wave = []
         prev_val = initial_val
         label_positions = []  # (col, value_hex)
+        duration = end - start
 
         for col in range(width):
-            t = start + (end - start) * col // width
-            val = binary_search_value(changes, t)
+            t = start + duration * col // width
+            while idx < len(changes) and changes[idx].time <= t:
+                idx += 1
+            val = changes[idx - 1].value if idx > 0 else None
 
             if val == prev_val:
                 wave.append('=')
@@ -1283,13 +1709,13 @@ class WaveformSession:
     # ------------------------------------------------------------------
 
     def check_signal_value(self, signal: str, expected_value: str,
-                           at_time: int) -> Dict[str, Any]:
+                           at_time) -> Dict[str, Any]:
         """Check if a signal equals expected value at a specific time.
 
         Args:
             signal: Signal name
             expected_value: Expected value (binary, hex with 0x, or decimal)
-            at_time: Time to check (ps)
+            at_time: Time to check (int ps, or '100ns'/'1.5us')
 
         Returns:
             {signal, time_ps, expected, actual, match, details}
@@ -1298,6 +1724,7 @@ class WaveformSession:
         full = self.resolve_signal(signal)
         if full is None:
             return {"signal": signal, "error": f"signal '{signal}' not found"}
+        at_time = coerce_time_to_ps(at_time)
 
         actual = binary_search_value(vcd.signals[full], at_time)
         width = vcd.signal_widths.get(full, len(actual) if actual else 0)
@@ -1349,13 +1776,13 @@ class WaveformSession:
             return None
 
     def find_signal_mismatch(self, signal_a: str, signal_b: str,
-                              time_window: Optional[List[int]] = None) -> List[Dict[str, Any]]:
+                              time_window=None) -> List[Dict[str, Any]]:
         """Find times when two signals have different values.
 
         Args:
             signal_a: First signal name
             signal_b: Second signal name
-            time_window: [start, end] optional filter
+            time_window: [start, end] optional filter; each may be int (ps) or '100ns'/'1.5us'
 
         Returns:
             List of {time_ps, time_ns, value_a, value_b} for mismatches
@@ -1380,8 +1807,8 @@ class WaveformSession:
         for c in changes_b:
             all_times.add(c.time)
 
-        tw_start = time_window[0] if time_window else 0
-        tw_end = time_window[1] if time_window else vcd.max_time
+        tw_start = coerce_time_to_ps(time_window[0]) if time_window else 0
+        tw_end = coerce_time_to_ps(time_window[1]) if time_window and len(time_window) > 1 else vcd.max_time
 
         mismatches = []
         prev_a = None

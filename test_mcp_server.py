@@ -88,7 +88,7 @@ def main():
         print(f"  Total tools: {len(tools)}")
         for t in tools:
             print(f"    - {t['name']}")
-        assert len(tools) == 17
+        assert len(tools) == 25
         print("  PASS")
 
         # 3. Load waveform

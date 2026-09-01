@@ -134,7 +134,7 @@ def main():
     print(f"  Registered tools: {len(tools)}")
     for t in tools:
         print(f"    - {t['name']}")
-    assert len(tools) == 17, f"Expected 17 tools, got {len(tools)}"
+    assert len(tools) == 25, f"Expected 25 tools, got {len(tools)}"
 
     # Load waveform
     print(f"\n[4] Load waveform: {os.path.basename(vcd_path)}")
