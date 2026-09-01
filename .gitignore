@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+*.egg
+dist/
+build/
+.eggs/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Waveform cache (pickle, auto-generated)
+.waveform_cache/
+
+# Converted VCD temp files
+*_fsdb_converted.vcd
+
+# Test artifacts
+*.log
+test_output/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# MCP Inspector local
+.mcp-inspector/
