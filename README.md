@@ -12,11 +12,17 @@ Parse a waveform once, then query signals, find AXI transactions, render ASCII w
 
 * **VCD + FSDB support**: Native VCD parsing; FSDB via Verdi's `fsdb2vcd` auto-conversion.
 
-* **25 structured tools**: Signal search, snapshot, edge detection, transaction analysis, burst aggregation, ASCII rendering, protocol checking, multi-session comparison, signal aliases, and more.
+* **32 structured tools**: Signal search, snapshot, edge detection, transaction analysis, AXI write/read channel correlation, burst aggregation, bus-level protocol checks, clock analysis, signal activity stats, dual-waveform diff, value diff between times, ASCII rendering, multi-session comparison, signal aliases, and more.
 
 * **Smart signal search**: Ranked relevance matching (exact > base name > suffix > component > substring), with support for bit-select suffixes like `wdata[31:0]`.
 
-* **AXI transaction analysis**: Automatically extract valid-ready transactions from all 5 AXI channels (AW/W/B/AR/R) with captured data values. One-call `analyze_axi_channel` auto-detects signals, aggregates W beats into bursts by `wlast`, and reports throughput/gap/duration statistics.
+* **AXI transaction analysis**: Automatically extract valid-ready transactions from all 5 AXI channels (AW/W/B/AR/R) with captured data values. One-call `analyze_axi_channel` auto-detects signals, aggregates W beats into bursts by `wlast`, and reports throughput/gap/duration statistics. `analyze_axi_write`/`analyze_axi_read` correlate address+data+response channels into complete transfers with latency breakdown.
+
+* **Bus-level protocol checks**: Detect AXI protocol violations including data instability while VALID=1/READY=0, BVALID before WLAST, and zero-width valid pulses.
+
+* **Clock & activity analysis**: Auto-detect clock signals and report period, frequency, duty cycle, jitter, and gating. Find dead signals (never toggle) and rank signals by change activity.
+
+* **Dual-waveform diff**: Compare two loaded waveforms signal-by-signal, report first mismatch time and value for each differing signal. Matches signals by base name across hierarchies.
 
 * **Multi-session support**: Load multiple waveforms simultaneously (e.g. golden vs actual) under different session IDs, switch between them, or pass `session_id` to any tool for cross-waveform comparison.
 
@@ -37,14 +43,12 @@ Parse a waveform once, then query signals, find AXI transactions, render ASCII w
 
 
 ```
-waveform_core.py (core library, no MCP dependency)
-
-   ├── waveform_mcp.py   (MCP Server — 25 tools over stdio JSON-RPC)
-
-   └── debug_waveform.py (CLI — backward-compatible, human-friendly)
+src/waveform_mcp/core.py    (core library, pure stdlib, no MCP dependency)
+   ├── src/waveform_mcp/server.py  (MCP Server — 32 tools over stdio JSON-RPC)
+   └── src/waveform_mcp/cli.py     (CLI — backward-compatible, human-friendly)
 ```
 
-The core library (`waveform_core.py`) contains all parsing and analysis logic. It can be used standalone in Python scripts, or exposed via MCP or CLI.
+The core library (`core.py`) contains all parsing and analysis logic. It can be used standalone in Python scripts, or exposed via MCP or CLI. The package uses a standard `src/` layout and is installable via `pip install -e .`.
 
 ## Installation
 
@@ -233,6 +237,23 @@ python test\_mcp\_server.py
 | `analyze_axi_channel(channel_prefix, max_n=100, session_id?)`          | One-call AXI channel analysis: auto-detect signals, extract transactions, aggregate W beats into bursts by `wlast`, report throughput/gap/duration stats. Channel: aw/w/b/ar/r. |
 | `get_transaction_stats(valid_signal, data_signals, ready_signal?, max_n=100, bytes_field?, session_id?)` | Extract transactions and compute cross-transaction stats: count, duration min/avg/max, gap min/avg/max, total bytes, throughput Mbps. |
 | `compare_transaction_fields(transactions, expected_field, actual_field)` | Compare two fields across all transactions, find mismatches.         |
+| `analyze_axi_write(max_n=100, session_id?)` | Correlate AW+W+B channels into complete write transfers with latency breakdown (AW->W, W-burst, WLAST->B, total). Time-proximity matching handles unequal channel counts. |
+| `analyze_axi_read(max_n=100, session_id?)` | Correlate AR+R channels into complete read transfers with latency breakdown (AR->R-first, R-burst, total). |
+
+### Protocol, Clock & Activity Analysis
+
+| Tool                                                     | Description                                          |
+| -------------------------------------------------------- | ---------------------------------------------------- |
+| `check_axi_protocol(channel="write", session_id?)`     | AXI bus-level protocol checks: data stability while VALID=1/READY=0, BVALID before WLAST, zero-width valid pulses. |
+| `analyze_clock(clock_signal?, session_id?)`             | Auto-detect clock and report period, frequency, duty cycle, jitter, and gating periods. |
+| `signal_activity_stats(module?, top_n=20, session_id?)` | Rank signals by change count, find dead signals (never toggle), report average changes per signal. |
+
+### Value Diff & Comparison
+
+| Tool                                                     | Description                                          |
+| -------------------------------------------------------- | ---------------------------------------------------- |
+| `value_diff_between_times(t1, t2, signals?, session_id?)` | Find all signals whose value changed between two time points. Useful for "what changed after reset?". |
+| `compare_waveforms(session_a, session_b, signals?, time_window?)` | Compare two loaded waveforms signal-by-signal, report first mismatch time and value for each differing signal. |
 
 ### Visualization
 
@@ -314,7 +335,7 @@ Here's how an agent would use the tools to debug a waveform:
 
 ## CLI Usage
 
-The CLI (`debug_waveform.py`) provides a human-friendly interface for manual debugging. It is backward-compatible with the original script.
+The CLI (`src/waveform_mcp/cli.py`) provides a human-friendly interface for manual debugging. It is backward-compatible with the original script.
 
 ### List signals
 
@@ -617,7 +638,7 @@ pip install "mcp\[cli]"
 
 * Check Python is in PATH (use full path to python.exe if needed).
 
-* Run `python waveform_mcp.py` directly — it should start and wait for input (no errors).
+* Run `python src/waveform_mcp/server.py` directly — it should start and wait for input (no errors).
 
 * Check client logs for connection errors.
 

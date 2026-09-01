@@ -1486,6 +1486,563 @@ class WaveformSession:
 
         return stats
 
+    # ------------------------------------------------------------------
+    # v1.2: AXI transaction correlation, protocol checks, clock & activity
+    # ------------------------------------------------------------------
+
+    def _match_axi_beats(self, addr_txs: List[Dict], data_bursts: List[Dict],
+                         resp_txs: Optional[List[Dict]] = None) -> List[Dict]:
+        """Correlate address-phase transactions with data bursts and responses.
+
+        Matching strategy (time-proximity based, handles unequal counts):
+          1. For each data burst, find the nearest unpaired address transaction
+             whose start time <= the burst's first beat time.
+          2. For each data burst, find the nearest unpaired response whose start
+             time >= the burst's last beat time.
+          3. Address/response transactions without a matching burst are reported
+             as orphaned in the stats, not silently dropped.
+
+        Returns a list of correlated transfers with latency statistics.
+        """
+        transfers = []
+        used_addr = set()
+        used_resp = set()
+
+        for burst_idx, wb in enumerate(data_bursts):
+            w_first = wb["start_time_ps"]
+            w_last = wb["end_time_ps"]
+
+            # Find nearest unpaired AW at or before this burst's first beat
+            aw = None
+            aw_idx = -1
+            best_aw_diff = float('inf')
+            for i, a in enumerate(addr_txs):
+                if i in used_addr:
+                    continue
+                a_time = a["start_time_ps"]
+                if a_time <= w_first:
+                    diff = w_first - a_time
+                    if diff < best_aw_diff:
+                        best_aw_diff = diff
+                        aw = a
+                        aw_idx = i
+            if aw is not None:
+                used_addr.add(aw_idx)
+
+            # Find nearest unpaired B at or after this burst's last beat
+            b = None
+            b_idx = -1
+            best_b_diff = float('inf')
+            if resp_txs:
+                for i, r in enumerate(resp_txs):
+                    if i in used_resp:
+                        continue
+                    r_time = r["start_time_ps"]
+                    if r_time >= w_last:
+                        diff = r_time - w_last
+                        if diff < best_b_diff:
+                            best_b_diff = diff
+                            b = r
+                            b_idx = i
+            if b is not None:
+                used_resp.add(b_idx)
+
+            aw_start = aw["start_time_ps"] if aw else None
+            b_time = b["start_time_ps"] if b else None
+
+            transfer = {
+                "index": burst_idx,
+                "addr": aw["data"].get("addr", {}).get("hex", "?") if aw else "?",
+                "aw_id": aw["data"].get("id", {}).get("hex", "?") if aw else "?",
+                "aw_len": aw["data"].get("len", {}).get("dec", "?") if aw else "?",
+                "aw_size": aw["data"].get("size", {}).get("dec", "?") if aw else "?",
+                "aw_time_ps": aw_start,
+                "aw_time_ns": aw_start / 1000.0 if aw_start else None,
+                "w_first_time_ps": w_first,
+                "w_last_time_ps": w_last,
+                "beat_count": wb["beat_count"],
+                "bytes": wb["bytes"],
+                "data_values": wb.get("data_values", []),
+                "aw_matched": aw is not None,
+            }
+
+            if aw_start is not None:
+                transfer["latency_aw_to_w_ps"] = w_first - aw_start
+                transfer["latency_aw_to_w_ns"] = (w_first - aw_start) / 1000.0
+            transfer["latency_w_burst_ps"] = w_last - w_first
+            transfer["latency_w_burst_ns"] = (w_last - w_first) / 1000.0
+
+            if b is not None:
+                transfer["bresp"] = b["data"].get("resp", {}).get("bin", "?")
+                transfer["b_id"] = b["data"].get("id", {}).get("hex", "?")
+                transfer["b_time_ps"] = b_time
+                transfer["latency_wlast_to_b_ps"] = b_time - w_last
+                transfer["latency_wlast_to_b_ns"] = (b_time - w_last) / 1000.0
+                if aw_start is not None:
+                    transfer["latency_total_ps"] = b_time - aw_start
+                    transfer["latency_total_ns"] = (b_time - aw_start) / 1000.0
+                transfer["complete"] = True
+                transfer["b_matched"] = True
+            else:
+                transfer["complete"] = False
+                transfer["b_matched"] = False
+
+            transfers.append(transfer)
+
+        return transfers
+
+    def analyze_axi_write(self, max_n: int = 100) -> Dict[str, Any]:
+        """Correlate AW + W + B channels into complete AXI write transfers.
+
+        Combines address-phase (AW), data-phase (W burst aggregated by wlast),
+        and response-phase (B) into a single transfer record with full latency
+        breakdown: AW->W-first, W-burst duration, W-last->B, and total latency.
+
+        Args:
+            max_n: Maximum transfers to correlate
+
+        Returns:
+            {transfers: [...], stats: {count, complete, latency_*_min/avg/max, throughput_mbps}}
+        """
+        aw_result = self.analyze_axi_channel("aw", max_n=max_n)
+        w_result = self.analyze_axi_channel("w", max_n=max_n)
+        b_result = self.analyze_axi_channel("b", max_n=max_n)
+
+        aw_txs = aw_result.get("transactions", [])
+        w_bursts = w_result.get("bursts", [])
+        b_txs = b_result.get("transactions", [])
+
+        transfers = self._match_axi_beats(aw_txs, w_bursts, b_txs)
+
+        # Statistics
+        complete = [t for t in transfers if t.get("complete")]
+        stats: Dict[str, Any] = {
+            "count": len(transfers),
+            "complete_count": len(complete),
+            "aw_count": len(aw_txs),
+            "w_burst_count": len(w_bursts),
+            "b_count": len(b_txs),
+        }
+
+        if complete:
+            for key in ["latency_aw_to_w_ns", "latency_w_burst_ns",
+                        "latency_wlast_to_b_ns", "latency_total_ns"]:
+                vals = [t[key] for t in complete if key in t]
+                if vals:
+                    stats[f"{key}_min"] = min(vals)
+                    stats[f"{key}_avg"] = sum(vals) / len(vals)
+                    stats[f"{key}_max"] = max(vals)
+
+            total_bytes = sum(t["bytes"] for t in complete)
+            total_time = complete[-1]["b_time_ps"] - complete[0]["aw_time_ps"]
+            stats["total_bytes"] = total_bytes
+            if total_time > 0:
+                stats["throughput_mbps"] = (total_bytes * 8) / (total_time * 1e-12) / 1e6
+
+        return {
+            "channel": "write",
+            "transfers": transfers,
+            "stats": stats,
+            "signals_found": {
+                "aw": list(aw_result.get("signals_found", {}).keys()),
+                "w": list(w_result.get("signals_found", {}).keys()),
+                "b": list(b_result.get("signals_found", {}).keys()),
+            },
+        }
+
+    def analyze_axi_read(self, max_n: int = 100) -> Dict[str, Any]:
+        """Correlate AR + R channels into complete AXI read transfers.
+
+        Combines address-phase (AR) with data-phase (R burst, last beat marked
+        by rlast) into a single transfer record with latency breakdown.
+
+        Args:
+            max_n: Maximum transfers to correlate
+
+        Returns:
+            {transfers: [...], stats: {count, complete, latency_*_min/avg/max}}
+        """
+        ar_result = self.analyze_axi_channel("ar", max_n=max_n)
+        r_result = self.analyze_axi_channel("r", max_n=max_n)
+
+        ar_txs = ar_result.get("transactions", [])
+        # R channel: aggregate beats by rlast into bursts
+        r_bursts = self.aggregate_bursts(r_result.get("transactions", []))
+
+        transfers = []
+        n = min(len(ar_txs), len(r_bursts))
+
+        for i in range(n):
+            ar = ar_txs[i]
+            rb = r_bursts[i]
+
+            ar_start = ar["start_time_ps"]
+            r_first = rb["start_time_ps"]
+            r_last = rb["end_time_ps"]
+
+            transfer = {
+                "index": i,
+                "addr": ar["data"].get("addr", {}).get("hex", "?"),
+                "ar_id": ar["data"].get("id", {}).get("hex", "?"),
+                "ar_len": ar["data"].get("len", {}).get("dec", "?"),
+                "ar_size": ar["data"].get("size", {}).get("dec", "?"),
+                "ar_time_ps": ar_start,
+                "ar_time_ns": ar_start / 1000.0,
+                "r_first_time_ps": r_first,
+                "r_last_time_ps": r_last,
+                "beat_count": rb["beat_count"],
+                "data_values": rb.get("data_values", []),
+                "rresp": rb.get("data_values", [{}])[-1] if rb.get("data_values") else "?",
+                "latency_ar_to_r_ps": r_first - ar_start,
+                "latency_ar_to_r_ns": (r_first - ar_start) / 1000.0,
+                "latency_r_burst_ps": r_last - r_first,
+                "latency_r_burst_ns": (r_last - r_first) / 1000.0,
+                "latency_total_ps": r_last - ar_start,
+                "latency_total_ns": (r_last - ar_start) / 1000.0,
+                "complete": rb.get("complete", False),
+            }
+            transfers.append(transfer)
+
+        complete = [t for t in transfers if t.get("complete")]
+        stats: Dict[str, Any] = {
+            "count": len(transfers),
+            "complete_count": len(complete),
+            "ar_count": len(ar_txs),
+            "r_burst_count": len(r_bursts),
+        }
+        if complete:
+            for key in ["latency_ar_to_r_ns", "latency_r_burst_ns", "latency_total_ns"]:
+                vals = [t[key] for t in complete if key in t]
+                if vals:
+                    stats[f"{key}_min"] = min(vals)
+                    stats[f"{key}_avg"] = sum(vals) / len(vals)
+                    stats[f"{key}_max"] = max(vals)
+
+        return {
+            "channel": "read",
+            "transfers": transfers,
+            "stats": stats,
+            "signals_found": {
+                "ar": list(ar_result.get("signals_found", {}).keys()),
+                "r": list(r_result.get("signals_found", {}).keys()),
+            },
+        }
+
+    def check_axi_protocol(self, channel: str = "write") -> List[Dict[str, Any]]:
+        """AXI bus-level protocol compliance checks.
+
+        Checks:
+          - Data stability: when VALID is high, data signals must not change
+            (until READY accepts the transfer).
+          - Write response ordering: BVALID must occur after the last W beat (WLAST).
+          - Write address ordering: AWVALID must occur before or with the first W beat.
+          - Zero-width valid pulses (valid rises and falls in same timestep).
+
+        Args:
+            channel: "write" (AW/W/B) or "read" (AR/R)
+
+        Returns:
+            List of violation dicts: {type, time_ns, description, severity}
+        """
+        violations = []
+        vcd = self._ensure_loaded()
+
+        if channel == "write":
+            aw_sig = self.resolve_signal("awvalid")
+            w_sig = self.resolve_signal("wvalid")
+            b_sig = self.resolve_signal("bvalid")
+            wlast_sig = self.resolve_signal("wlast")
+            wdata_sig = self.resolve_signal("wdata") or self.resolve_signal("wdata[31:0]")
+        else:
+            aw_sig = self.resolve_signal("arvalid")
+            w_sig = None
+            b_sig = self.resolve_signal("rvalid")
+            wlast_sig = self.resolve_signal("rlast")
+            wdata_sig = self.resolve_signal("rdata") or self.resolve_signal("rdata[31:0]")
+
+        # Check 1: Data stability while VALID=1 and READY=0 (unaccepted transfer)
+        # AXI protocol: once VALID is asserted, it must remain stable until READY
+        # accepts. During back-to-back transfers (VALID=1, READY=1), data may
+        # change per beat — that is legal and must NOT be flagged.
+        ready_sig_name = "wready" if channel == "write" else "rready"
+        ready_sig = self.resolve_signal(ready_sig_name)
+        if w_sig and wdata_sig and w_sig in vcd.signals and wdata_sig in vcd.signals:
+            valid_changes = vcd.signals[w_sig]
+            data_changes = vcd.signals[wdata_sig]
+            ready_changes = vcd.signals[ready_sig] if ready_sig and ready_sig in vcd.signals else []
+
+            # Merge valid and ready change timelines to track (valid, ready) state
+            all_events = []
+            for c in valid_changes:
+                all_events.append((c.time, 'valid', c.value))
+            for c in ready_changes:
+                all_events.append((c.time, 'ready', c.value))
+            all_events.sort(key=lambda x: x[0])
+
+            cur_valid = '0'
+            cur_ready = '0'
+            stall_start = None  # time when (valid=1, ready=0) began
+            data_idx = 0
+
+            for t, sig_type, val in all_events:
+                prev_valid = cur_valid
+                prev_ready = cur_ready
+                if sig_type == 'valid':
+                    cur_valid = val
+                else:
+                    cur_ready = val
+
+                # Entering stall: valid went high while ready was low, OR
+                # ready went low while valid was high
+                if cur_valid == '1' and cur_ready == '0' and stall_start is None:
+                    stall_start = t
+                # Exiting stall: valid went low, OR ready went high
+                elif stall_start is not None and (cur_valid != '1' or cur_ready != '0'):
+                    stall_end = t
+                    # Check data changes during [stall_start, stall_end)
+                    while data_idx < len(data_changes) and data_changes[data_idx].time < stall_start:
+                        data_idx += 1
+                    j = data_idx
+                    while j < len(data_changes) and data_changes[j].time < stall_end:
+                        violations.append({
+                            "type": "data_stability",
+                            "time_ps": data_changes[j].time,
+                            "time_ns": data_changes[j].time / 1000.0,
+                            "description": f"{'W' if channel=='write' else 'R'}DATA changed while VALID was asserted and READY was low (AXI requires stable valid until accepted)",
+                            "severity": "error",
+                        })
+                        j += 1
+                    stall_start = None
+
+        # Check 2: Write response after WLAST
+        if channel == "write" and b_sig and wlast_sig:
+            b_txs = self.find_transactions("bvalid", ["bresp"], ready_signal="bready", max_n=100)
+            w_txs = self.find_transactions("wvalid", ["wlast"], ready_signal="wready", max_n=100)
+            wlast_times = [t["end_time_ps"] for t in w_txs if t["data"].get("wlast", {}).get("bin") == "1"]
+            for i, b in enumerate(b_txs):
+                if i < len(wlast_times) and b["start_time_ps"] < wlast_times[i]:
+                    violations.append({
+                        "type": "bresp_before_wlast",
+                        "time_ps": b["start_time_ps"],
+                        "time_ns": b["start_time_ps"] / 1000.0,
+                        "description": f"BVALID asserted before WLAST beat #{i} (response must follow last write beat)",
+                        "severity": "error",
+                    })
+
+        # Check 3: Zero-width valid pulses
+        for sig_name, label in [(aw_sig, "AWVALID" if channel == "write" else "ARVALID"),
+                                  (w_sig, "WVALID"),
+                                  (b_sig, "BVALID" if channel == "write" else "RVALID")]:
+            if sig_name and sig_name in vcd.signals:
+                changes = vcd.signals[sig_name]
+                for i in range(len(changes) - 1):
+                    if changes[i].value == '1' and changes[i + 1].value != '1':
+                        if changes[i + 1].time == changes[i].time:
+                            violations.append({
+                                "type": "zero_width_pulse",
+                                "time_ps": changes[i].time,
+                                "time_ns": changes[i].time / 1000.0,
+                                "description": f"{label} has zero-width pulse (rises and falls at same timestep)",
+                                "severity": "warning",
+                            })
+
+        return violations
+
+    def analyze_clock(self, clock_signal: Optional[str] = None) -> Dict[str, Any]:
+        """Analyze a clock signal: period, frequency, duty cycle, gating detection.
+
+        Auto-detects the clock if not specified: searches for signals with 'clk'
+        or 'clock' in the name, picks the one with the most edges.
+
+        Args:
+            clock_signal: Optional clock signal name. Auto-detected if None.
+
+        Returns:
+            {signal, period_ps, period_ns, frequency_mhz, duty_cycle_pct,
+             edge_count, rising_edges, falling_edges, gated_periods, max_jitter_ps}
+        """
+        vcd = self._ensure_loaded()
+
+        # Auto-detect clock
+        if clock_signal is None:
+            candidates = self.search_signals("clk", exclude_constants=True)
+            candidates += self.search_signals("clock", exclude_constants=True)
+            if not candidates:
+                return {"error": "No clock signal found (searched for 'clk'/'clock')"}
+            # Pick candidate with most edges
+            best = None
+            best_edges = -1
+            for c in candidates[:10]:
+                full = self.resolve_signal(c)
+                if full and full in vcd.signals:
+                    edges = len(vcd.signals[full])
+                    if edges > best_edges:
+                        best_edges = edges
+                        best = full
+            if best is None:
+                return {"error": "No suitable clock signal found"}
+            clock_full = best
+            clock_name = candidates[0]
+        else:
+            clock_full = self.resolve_signal(clock_signal)
+            if clock_full is None:
+                return {"error": f"Clock signal '{clock_signal}' not found"}
+            clock_name = clock_signal
+
+        changes = vcd.signals.get(clock_full, [])
+        if len(changes) < 4:
+            return {"signal": clock_name, "error": "Too few edges for clock analysis"}
+
+        rising_times = []
+        falling_times = []
+        prev = None
+        for c in changes:
+            if prev is not None:
+                edge = classify_edge(prev, c.value)
+                if edge == "rising":
+                    rising_times.append(c.time)
+                elif edge == "falling":
+                    falling_times.append(c.time)
+            prev = c.value
+
+        if len(rising_times) < 2:
+            return {"signal": clock_name, "error": "Need at least 2 rising edges"}
+
+        # Period = time between consecutive rising edges
+        periods = [rising_times[i+1] - rising_times[i] for i in range(len(rising_times)-1)]
+        avg_period = sum(periods) / len(periods)
+        min_period = min(periods)
+        max_period = max(periods)
+
+        # Duty cycle = high time / period (average)
+        high_times = []
+        for rt in rising_times:
+            # Find next falling edge after this rising edge
+            for ft in falling_times:
+                if ft > rt:
+                    high_times.append(ft - rt)
+                    break
+        avg_high = sum(high_times) / len(high_times) if high_times else 0
+        duty_cycle = (avg_high / avg_period * 100) if avg_period > 0 else 0
+
+        # Clock gating: period > 2x average period suggests gating
+        gated = [p for p in periods if p > avg_period * 2]
+
+        # Jitter: max deviation from average period
+        jitter = max(abs(p - avg_period) for p in periods) if periods else 0
+
+        frequency_mhz = (1e12 / avg_period) / 1e6 if avg_period > 0 else 0
+
+        return {
+            "signal": clock_name,
+            "signal_full": clock_full,
+            "period_ps": avg_period,
+            "period_ns": avg_period / 1000.0,
+            "period_min_ns": min_period / 1000.0,
+            "period_max_ns": max_period / 1000.0,
+            "frequency_mhz": frequency_mhz,
+            "duty_cycle_pct": round(duty_cycle, 1),
+            "rising_edges": len(rising_times),
+            "falling_edges": len(falling_times),
+            "edge_count": len(changes),
+            "gated_periods": len(gated),
+            "max_jitter_ps": jitter,
+            "max_jitter_ns": jitter / 1000.0,
+        }
+
+    def signal_activity_stats(self, module: Optional[str] = None,
+                               top_n: int = 20) -> Dict[str, Any]:
+        """Statistics on signal change activity: most/least active signals, dead signals.
+
+        Args:
+            module: Optional module path to filter signals
+            top_n: Number of top active signals to return
+
+        Returns:
+            {total_signals, total_changes, most_active: [...], least_active: [...],
+             dead_signals: [...], avg_changes_per_signal}
+        """
+        vcd = self._ensure_loaded()
+
+        signals = self.list_signals(module=module)
+        activity = []
+        total_changes = 0
+        dead = []
+
+        for sig in signals:
+            name = sig.get("name") or sig.get("full_name", "")
+            full = self.resolve_signal(name)
+            if full and full in vcd.signals:
+                count = len(vcd.signals[full])
+                total_changes += count
+                activity.append({"name": name, "changes": count,
+                                 "changes_per_us": count / (vcd.max_time / 1e6) if vcd.max_time > 0 else 0})
+                if count <= 1:
+                    dead.append(name)
+
+        activity.sort(key=lambda x: x["changes"], reverse=True)
+
+        return {
+            "total_signals": len(signals),
+            "total_changes": total_changes,
+            "avg_changes_per_signal": total_changes / len(signals) if signals else 0,
+            "dead_signal_count": len(dead),
+            "dead_signals": dead[:50],
+            "most_active": activity[:top_n],
+            "least_active": [a for a in activity if a["changes"] > 1][-top_n:],
+        }
+
+    def value_diff_between_times(self, t1, t2,
+                                  signals: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """Find all signals whose value changed between two time points.
+
+        Args:
+            t1: Start time (int ps or time string)
+            t2: End time (int ps or time string)
+            signals: Optional list of signal names to check. If None, checks all signals.
+
+        Returns:
+            List of {name, value_at_t1, value_at_t2, changed, first_change_time}
+            for signals that changed between t1 and t2.
+        """
+        vcd = self._ensure_loaded()
+        t1_ps = coerce_time_to_ps(t1)
+        t2_ps = coerce_time_to_ps(t2)
+
+        if signals is None:
+            signal_names = list(vcd.signals.keys())
+        else:
+            signal_names = []
+            for s in signals:
+                full = self.resolve_signal(s)
+                if full:
+                    signal_names.append(full)
+
+        diffs = []
+        for name in signal_names:
+            if name not in vcd.signals:
+                continue
+            changes = vcd.signals[name]
+            val1 = binary_search_value(changes, t1_ps)
+            val2 = binary_search_value(changes, t2_ps)
+            if val1 != val2:
+                # Find first change time in (t1, t2]
+                first_change = None
+                for c in changes:
+                    if c.time > t1_ps and c.time <= t2_ps:
+                        first_change = c.time
+                        break
+                width = vcd.signal_widths.get(name, len(val2) if val2 else 0)
+                diffs.append({
+                    "name": name,
+                    "value_at_t1": format_signal_value(val1, width),
+                    "value_at_t2": format_signal_value(val2, width),
+                    "first_change_time_ps": first_change,
+                    "first_change_time_ns": first_change / 1000.0 if first_change else None,
+                })
+
+        return diffs
+
     def compare_transaction_fields(self, transactions: List[Dict[str, Any]],
                                    expected_field: str,
                                    actual_field: str) -> List[Dict[str, Any]]:

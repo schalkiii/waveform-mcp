@@ -40,7 +40,8 @@ def send_jsonrpc(proc, method, params=None, msg_id=1):
 
 def main():
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    mcp_script = os.path.join(script_dir, "waveform_mcp.py")
+    project_root = os.path.dirname(script_dir)
+    mcp_script = os.path.join(project_root, "src", "waveform_mcp", "server.py")
     test_vcd = os.path.join(script_dir, "test_waveform.vcd")
 
     print("Starting MCP Server...")
@@ -88,7 +89,7 @@ def main():
         print(f"  Total tools: {len(tools)}")
         for t in tools:
             print(f"    - {t['name']}")
-        assert len(tools) == 25
+        assert len(tools) == 32
         print("  PASS")
 
         # 3. Load waveform

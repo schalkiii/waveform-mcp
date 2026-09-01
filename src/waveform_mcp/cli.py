@@ -36,7 +36,7 @@ from pathlib import Path
 # Ensure local imports work regardless of CWD
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from waveform_core import (
+from waveform_mcp.core import (
     WaveformSession,
     auto_discover_signals,
     value_to_hex,
@@ -201,7 +201,7 @@ def legacy_probe(session: WaveformSession, signal_list: list, probe_time: int, a
             results[sig] = None
             continue
 
-        from waveform_core import binary_search_value
+        from waveform_mcp.core import binary_search_value
         vcd = session._vcd
         val = binary_search_value(vcd.signals[full], probe_time)
         width = vcd.signal_widths.get(full, len(val) if val else 0)
@@ -408,7 +408,7 @@ Examples:
 
             if not watch_list:
                 # Auto-discover
-                from waveform_core import detect_mode_at_time
+                from waveform_mcp.core import detect_mode_at_time
                 mode_bit = detect_mode_at_time(session, use_time)
                 discovered = auto_discover_signals(session, mode_bit)
                 resolved_override = {sig.split('.')[-1]: sig for sig in discovered}
@@ -426,7 +426,7 @@ Examples:
             # Build snapshot
             watch_vals = {}
             for short_name, full_path in resolved_override.items():
-                from waveform_core import binary_search_value
+                from waveform_mcp.core import binary_search_value
                 vcd = session._vcd
                 val = binary_search_value(vcd.signals[full_path], use_time)
                 width = vcd.signal_widths.get(full_path, len(val) if val else 0)
@@ -448,7 +448,7 @@ Examples:
                             continue
                         result_sig = session.resolve_signal('result')
                         if result_sig:
-                            from waveform_core import binary_search_value
+                            from waveform_mcp.core import binary_search_value
                             vcd = session._vcd
                             r_val = binary_search_value(vcd.signals[result_sig], t)
                             if r_val and all(c in '01' for c in r_val):

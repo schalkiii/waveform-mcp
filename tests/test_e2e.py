@@ -13,8 +13,8 @@ import json
 import subprocess
 import time
 
-PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, PROJECT_DIR)
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(PROJECT_DIR, "src"))
 
 
 def send_jsonrpc(proc, method, params=None, msg_id=1):
@@ -68,7 +68,7 @@ def find_test_vcd():
     candidates = [
         r"D:\workspace\axi2mem\sim\axi2mem_tb.vcd",
         r"D:\workspace\axi2mem\sim\axi2mem_rand_tb.vcd",
-        os.path.join(PROJECT_DIR, "test_waveform.vcd"),
+        os.path.join(PROJECT_DIR, "tests/test_waveform.vcd"),
     ]
     for c in candidates:
         if os.path.exists(c):
@@ -90,7 +90,7 @@ def main():
     print(f"VCD: {vcd_path}")
     print("=" * 70)
 
-    mcp_script = os.path.join(PROJECT_DIR, "waveform_mcp.py")
+    mcp_script = os.path.join(PROJECT_DIR, "src/waveform_mcp/server.py")
 
     # Start MCP server
     print("\n[1] Starting MCP Server...")
@@ -134,7 +134,7 @@ def main():
     print(f"  Registered tools: {len(tools)}")
     for t in tools:
         print(f"    - {t['name']}")
-    assert len(tools) == 25, f"Expected 25 tools, got {len(tools)}"
+    assert len(tools) == 32, f"Expected 32 tools, got {len(tools)}"
 
     # Load waveform
     print(f"\n[4] Load waveform: {os.path.basename(vcd_path)}")

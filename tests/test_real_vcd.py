@@ -14,7 +14,7 @@ import json
 # Ensure waveform_core is importable from current directory
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from waveform_core import WaveformSession
+from waveform_mcp.core import WaveformSession
 
 
 def test_load(vcd_path):
@@ -445,7 +445,7 @@ def main():
     if len(sys.argv) > 1:
         test_vcd = sys.argv[1]
     else:
-        test_vcd = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_waveform.vcd")
+        test_vcd = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests/test_waveform.vcd")
 
     if not os.path.exists(test_vcd):
         print(f"VCD not found: {test_vcd}")

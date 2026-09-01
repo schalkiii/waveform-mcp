@@ -32,7 +32,7 @@ from typing import List, Dict, Optional, Any
 # Ensure local imports work regardless of CWD
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from waveform_core import WaveformSession
+from waveform_mcp.core import WaveformSession, coerce_time_to_ps
 
 from mcp.server.mcpserver import MCPServer
 
@@ -735,6 +735,255 @@ def check_valid_ready_protocol(valid_signal: str,
         "valid_signal": valid_signal,
         "ready_signal": ready_signal,
     })
+
+
+
+# ---------------------------------------------------------------------------
+# v1.2: AXI correlation, protocol checks, clock & activity, dual-waveform diff
+# ---------------------------------------------------------------------------
+
+@server.tool()
+def analyze_axi_write(max_n: int = 100,
+                      session_id: Optional[str] = None) -> Dict[str, Any]:
+    """Correlate AW + W + B channels into complete AXI write transfers.
+
+    Combines address-phase (AW), data-phase (W burst aggregated by wlast),
+    and response-phase (B) into a single transfer record with full latency
+    breakdown: AW->W-first, W-burst duration, W-last->B, and total latency.
+    Uses time-proximity matching to handle unequal channel transaction counts.
+
+    Args:
+        max_n: Maximum transfers to correlate
+        session_id: Optional session ID (defaults to active session)
+
+    Returns:
+        {transfers: [...], stats: {count, complete, latency_*_min/avg/max, throughput_mbps}}
+    """
+    return _safe_call(lambda: _require_session(session_id).analyze_axi_write(max_n=max_n))
+
+
+@server.tool()
+def analyze_axi_read(max_n: int = 100,
+                     session_id: Optional[str] = None) -> Dict[str, Any]:
+    """Correlate AR + R channels into complete AXI read transfers.
+
+    Combines address-phase (AR) with data-phase (R burst, last beat marked
+    by rlast) into a single transfer record with latency breakdown.
+
+    Args:
+        max_n: Maximum transfers to correlate
+        session_id: Optional session ID (defaults to active session)
+
+    Returns:
+        {transfers: [...], stats: {count, complete, latency_*_min/avg/max}}
+    """
+    return _safe_call(lambda: _require_session(session_id).analyze_axi_read(max_n=max_n))
+
+
+@server.tool()
+def check_axi_protocol(channel: str = "write",
+                       session_id: Optional[str] = None) -> Dict[str, Any]:
+    """AXI bus-level protocol compliance checks.
+
+    Checks:
+      - Data stability: WDATA/RDATA must not change while VALID=1 and READY=0
+      - Write response ordering: BVALID must occur after the last W beat (WLAST)
+      - Zero-width valid pulses (valid rises and falls at same timestep)
+
+    Args:
+        channel: "write" (AW/W/B) or "read" (AR/R)
+        session_id: Optional session ID (defaults to active session)
+
+    Returns:
+        {violations: [{type, time_ns, description, severity}], count, by_type}
+    """
+    def _check():
+        violations = _require_session(session_id).check_axi_protocol(channel)
+        by_type = {}
+        for v in violations:
+            by_type[v["type"]] = by_type.get(v["type"], 0) + 1
+        return {"violations": violations, "count": len(violations), "by_type": by_type}
+    return _safe_call(_check)
+
+
+@server.tool()
+def analyze_clock(clock_signal: Optional[str] = None,
+                  session_id: Optional[str] = None) -> Dict[str, Any]:
+    """Analyze a clock signal: period, frequency, duty cycle, jitter, gating.
+
+    Auto-detects the clock if not specified: searches for signals with 'clk'
+    or 'clock' in the name, picks the one with the most edges.
+
+    Args:
+        clock_signal: Optional clock signal name. Auto-detected if None.
+        session_id: Optional session ID (defaults to active session)
+
+    Returns:
+        {signal, period_ns, frequency_mhz, duty_cycle_pct, rising_edges,
+         falling_edges, gated_periods, max_jitter_ns}
+    """
+    return _safe_call(lambda: _require_session(session_id).analyze_clock(clock_signal))
+
+
+@server.tool()
+def signal_activity_stats(module: Optional[str] = None,
+                          top_n: int = 20,
+                          session_id: Optional[str] = None) -> Dict[str, Any]:
+    """Statistics on signal change activity: most/least active signals, dead signals.
+
+    Useful for finding signals that never toggle (dead/constants) or identifying
+    the most active signals in a design.
+
+    Args:
+        module: Optional module path to filter signals
+        top_n: Number of top active signals to return (default: 20)
+        session_id: Optional session ID (defaults to active session)
+
+    Returns:
+        {total_signals, total_changes, avg_changes_per_signal, dead_signal_count,
+         dead_signals: [...], most_active: [...], least_active: [...]}
+    """
+    return _safe_call(lambda: _require_session(session_id).signal_activity_stats(
+        module=module, top_n=top_n))
+
+
+@server.tool()
+def value_diff_between_times(t1, t2,
+                              signals: Optional[List[str]] = None,
+                              session_id: Optional[str] = None) -> Dict[str, Any]:
+    """Find all signals whose value changed between two time points.
+
+    Useful for "what changed after reset?" or "what changed between two cycles?"
+
+    Args:
+        t1: Start time (int ps or time string like '100ns')
+        t2: End time (int ps or time string like '200ns')
+        signals: Optional list of signal names to check. If None, checks all signals.
+        session_id: Optional session ID (defaults to active session)
+
+    Returns:
+        {changed_count, diffs: [{name, value_at_t1, value_at_t2, first_change_time_ns}]}
+    """
+    def _diff():
+        diffs = _require_session(session_id).value_diff_between_times(t1, t2, signals)
+        return {"changed_count": len(diffs), "diffs": diffs, "t1": t1, "t2": t2}
+    return _safe_call(_diff)
+
+
+@server.tool()
+def compare_waveforms(session_a: str,
+                      session_b: str,
+                      signals: Optional[List[str]] = None,
+                      time_window=None) -> Dict[str, Any]:
+    """Compare two loaded waveforms and find signal value differences.
+
+    Load both waveforms first with load_waveform(session_id='a') and
+    load_waveform(session_id='b'), then call this tool to compare them.
+    Signals are matched by base name (last path component). For each matched
+    signal, scans the time window and reports the first time the values differ.
+
+    Args:
+        session_a: Session ID of the first waveform (e.g. 'golden')
+        session_b: Session ID of the second waveform (e.g. 'actual')
+        signals: Optional list of signal base names to compare. If None, compares all.
+        time_window: Optional [start, end] time range to limit comparison
+
+    Returns:
+        {compared_count, mismatch_count, mismatches: [{signal, first_diff_time_ns,
+         value_a, value_b}], common_signals, only_in_a, only_in_b}
+    """
+    def _compare():
+        if session_a not in _sessions:
+            return _error_response(f"Session '{session_a}' not found", "session_not_found")
+        if session_b not in _sessions:
+            return _error_response(f"Session '{session_b}' not found", "session_not_found")
+
+        sess_a = _sessions[session_a]
+        sess_b = _sessions[session_b]
+        vcd_a = sess_a._ensure_loaded()
+        vcd_b = sess_b._ensure_loaded()
+
+        # Build base-name -> full-name maps for both sessions
+        def _base_map(vcd):
+            m = {}
+            for full in vcd.signals:
+                base = full.split('.')[-1]
+                if base not in m:
+                    m[base] = full
+            return m
+
+        map_a = _base_map(vcd_a)
+        map_b = _base_map(vcd_b)
+
+        # Determine which signals to compare
+        if signals:
+            bases_to_check = [s.split('.')[-1] for s in signals]
+        else:
+            bases_to_check = sorted(set(map_a.keys()) & set(map_b.keys()))
+
+        only_in_a = sorted(set(map_a.keys()) - set(map_b.keys()))
+        only_in_b = sorted(set(map_b.keys()) - set(map_a.keys()))
+
+        tw_start = coerce_time_to_ps(time_window[0]) if time_window else 0
+        tw_end = coerce_time_to_ps(time_window[1]) if time_window and len(time_window) > 1 else min(vcd_a.max_time, vcd_b.max_time)
+
+        from waveform_mcp.core import binary_search_value
+        mismatches = []
+        compared = 0
+
+        for base in bases_to_check:
+            if base not in map_a or base not in map_b:
+                continue
+            compared += 1
+            full_a = map_a[base]
+            full_b = map_b[base]
+            changes_a = vcd_a.signals[full_a]
+            changes_b = vcd_b.signals[full_b]
+
+            # Merge change timestamps and find first difference
+            all_times = sorted(set(
+                [c.time for c in changes_a if tw_start <= c.time <= tw_end] +
+                [c.time for c in changes_b if tw_start <= c.time <= tw_end]
+            ))
+
+            first_diff = None
+            val_a_at_diff = None
+            val_b_at_diff = None
+            for t in all_times:
+                va = binary_search_value(changes_a, t)
+                vb = binary_search_value(changes_b, t)
+                if va != vb:
+                    first_diff = t
+                    val_a_at_diff = va
+                    val_b_at_diff = vb
+                    break
+
+            if first_diff is not None:
+                mismatches.append({
+                    "signal": base,
+                    "signal_a_full": full_a,
+                    "signal_b_full": full_b,
+                    "first_diff_time_ps": first_diff,
+                    "first_diff_time_ns": first_diff / 1000.0,
+                    "value_a": val_a_at_diff,
+                    "value_b": val_b_at_diff,
+                })
+
+        return {
+            "session_a": session_a,
+            "session_b": session_b,
+            "compared_count": compared,
+            "mismatch_count": len(mismatches),
+            "mismatches": mismatches,
+            "common_signals_count": len(bases_to_check),
+            "only_in_a_count": len(only_in_a),
+            "only_in_a": only_in_a[:50],
+            "only_in_b_count": len(only_in_b),
+            "only_in_b": only_in_b[:50],
+            "time_window_ps": [tw_start, tw_end],
+        }
+
+    return _safe_call(_compare)
 
 
 # ---------------------------------------------------------------------------

@@ -4,12 +4,12 @@ import sys
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from waveform_core import WaveformSession
+from waveform_mcp.core import WaveformSession
 
 
 def test_load_parse():
     print("=== Test 1: Load & Parse ===")
-    session = WaveformSession("test_waveform.vcd", use_cache=False)
+    session = WaveformSession("tests/test_waveform.vcd", use_cache=False)
     info = session.info()
     print(f"  Signals: {info['signal_count']}")
     print(f"  Max time: {info['max_time_ps']}ps")
@@ -117,7 +117,7 @@ def test_cache(session):
     assert os.path.exists(cache_path)
 
     # Load new session from cache
-    session2 = WaveformSession("test_waveform.vcd", use_cache=True)
+    session2 = WaveformSession("tests/test_waveform.vcd", use_cache=True)
     info2 = session2.info()
     print(f"  Loaded from cache: {info2['signal_count']} signals")
     assert info2["signal_count"] == 8
