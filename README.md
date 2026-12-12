@@ -14,7 +14,7 @@ skills/waveform-debug/
     commands.md           15 个子命令的每个参数和输出字段
   scripts/
     wf.py                 入口：python3 wf.py <命令> <波形>
-    waveform_mcp/
+    waveform_debug/
       cli.py              15 个子命令，默认 JSON，--text 给人看
       core.py             WaveformSession：解析、取值、边沿、事务、AXI、协议、时钟、diff
       analysis.py         泛用分析：X 区间、状态机序列、握手等待、burst 统计
@@ -30,8 +30,8 @@ docs/DESIGN.md            设计与实测数据
 ## 安装
 
 ```bash
-git clone https://github.com/schalkiii/waveform-mcp.git ~/tools/waveform-mcp
-python3 ~/tools/waveform-mcp/skills/waveform-debug/scripts/wf.py doctor
+git clone https://github.com/schalkiii/waveform-mcp.git ~/tools/waveform-debug
+python3 ~/tools/waveform-debug/skills/waveform-debug/scripts/wf.py doctor
 ```
 
 内网机器不能 clone 的话，`scp -r skills/waveform-debug` 过去就行，目录自包含。挂成 Skill 就是把 `waveform-debug` 整个目录放进 agent 的 skills 目录（`~/.claude/skills/`、`~/.agents/skills/`，或各运行时自己的位置）。

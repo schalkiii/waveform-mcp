@@ -1,6 +1,6 @@
 #!/bin/sh
 # Zero-install launcher so `wf ...` works after a symlink into ~/bin:
-#   ln -s /path/to/waveform-mcp/bin/wf ~/bin/wf
+#   ln -s /path/to/waveform-debug/bin/wf ~/bin/wf
 # Resolves the checkout through symlinks, then hands over to wf.py.
 set -e
 target="$0"

@@ -1,4 +1,4 @@
-"""waveform_mcp - read, analyze and debug digital simulation waveforms.
+"""waveform_debug - read, analyze and debug digital simulation waveforms.
 
 The package is the engine behind the `wf.py` CLI that ships in this skill. It
 parses VCD with the standard library and FSDB through Verdi NPI, then answers

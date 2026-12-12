@@ -7,7 +7,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "skills", "waveform-debug", "scripts"))
 os.chdir(os.path.dirname(_HERE))  # the tests below use repo-relative paths
-from waveform_mcp.core import WaveformSession
+from waveform_debug.core import WaveformSession
 
 
 def test_load_parse():

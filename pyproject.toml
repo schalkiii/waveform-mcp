@@ -29,7 +29,7 @@ Repository = "https://github.com/schalkiii/waveform-mcp"
 Issues = "https://github.com/schalkiii/waveform-mcp/issues"
 
 [project.scripts]
-wf = "waveform_mcp.cli:main"
+wf = "waveform_debug.cli:main"
 
 [tool.setuptools]
 package-dir = { "" = "skills/waveform-debug/scripts" }
@@ -38,4 +38,4 @@ package-dir = { "" = "skills/waveform-debug/scripts" }
 where = ["skills/waveform-debug/scripts"]
 
 [tool.setuptools.package-data]
-waveform_mcp = ["*.md"]
+waveform_debug = ["*.md"]

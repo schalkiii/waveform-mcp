@@ -19,7 +19,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "skills", "waveform-debug", "scripts"))
 
-from waveform_mcp.core import WaveformSession  # noqa: E402
+from waveform_debug.core import WaveformSession  # noqa: E402
 
 HEADER = """$date today $end
 $timescale 1ns $end

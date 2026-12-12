@@ -40,7 +40,7 @@ class _Fsdb:
         src = os.path.join(root, "src")
         if src not in sys.path:
             sys.path.insert(0, src)
-        from waveform_mcp.core import parse_vcd
+        from waveform_debug.core import parse_vcd
 
         self.path = path
         source = os.environ.get("FAKE_PYNPI_VCD") or path

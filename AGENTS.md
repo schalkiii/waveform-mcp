@@ -13,7 +13,7 @@ python3 skills/waveform-debug/scripts/wf.py <command> <file> [flags]   # the int
 python3 wf.py <command> <file> [flags]                                  # same thing, repo root shim
 ```
 
-The package sits inside the skill (`skills/waveform-debug/scripts/waveform_mcp/`),
+The package sits inside the skill (`skills/waveform-debug/scripts/waveform_debug/`),
 so copying `skills/waveform-debug/` to another machine is enough to run it. Do not
 move code back out to a top-level `src/`.
 
@@ -37,7 +37,7 @@ skills/waveform-debug/
   SKILL.md                 when to use which command, method, common mistakes
   references/              methodology.md, commands.md
   scripts/wf.py            self-contained entry point
-  scripts/waveform_mcp/
+  scripts/waveform_debug/
     core.py                WaveformSession — all query logic, no I/O policy
     analysis.py            design-agnostic views: X, state sequence, stalls, bursts
     store.py               SignalChanges — parallel arrays per signal

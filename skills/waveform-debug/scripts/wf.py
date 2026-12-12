@@ -11,7 +11,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from waveform_mcp.cli import main  # noqa: E402
+from waveform_debug.cli import main  # noqa: E402
 
 if __name__ == "__main__":
     sys.exit(main())

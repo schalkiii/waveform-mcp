@@ -21,8 +21,8 @@ sys.path.insert(0, os.path.join(ROOT, "tests", "fake_pynpi"))
 VCD = os.path.join(ROOT, "tests", "test_waveform.vcd")
 os.environ["FAKE_PYNPI_VCD"] = VCD
 
-from waveform_mcp.core import WaveformSession  # noqa: E402
-from waveform_mcp.backends import npi as npi_backend  # noqa: E402
+from waveform_debug.core import WaveformSession  # noqa: E402
+from waveform_debug.backends import npi as npi_backend  # noqa: E402
 
 PASSED = 0
 FAILED = 0
