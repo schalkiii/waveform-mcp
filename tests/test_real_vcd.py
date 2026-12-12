@@ -11,8 +11,10 @@ import os
 import time
 import json
 
-# Ensure waveform_core is importable from current directory
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Make the package importable from a plain checkout
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _HERE)
+sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "src"))
 
 from waveform_mcp.core import WaveformSession
 

@@ -3,7 +3,10 @@
 import sys
 import os
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _HERE)
+sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "src"))
+os.chdir(os.path.dirname(_HERE))  # the tests below use repo-relative paths
 from waveform_mcp.core import WaveformSession
 
 

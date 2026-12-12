@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "waveform-mcp"
-version = "1.2.0"
-description = "MCP Server that lets AI agents read, analyze, and debug VCD/FSDB waveform files from digital circuit simulations."
+version = "2.0.0"
+description = "Answer questions about VCD/FSDB simulation dumps from the command line: signal values, edges, AXI/valid-ready transactions, protocol checks, clock stats, dump diff. Ships a Skill for agents and an optional MCP front end."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "schalkiii" }]
-keywords = ["mcp", "vcd", "fsdb", "waveform", "verilog", "digital-circuit", "debug", "axi"]
+keywords = ["cli", "agent", "skill", "mcp", "vcd", "fsdb", "waveform", "verilog", "digital-circuit", "debug", "axi"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -38,7 +38,8 @@ Issues = "https://github.com/schalkiii/waveform-mcp/issues"
 
 [project.scripts]
 waveform-mcp = "waveform_mcp.server:main"
-debug-waveform = "waveform_mcp.cli:main"
+wf = "waveform_mcp.cli:main"
+waveform-debug = "waveform_mcp.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

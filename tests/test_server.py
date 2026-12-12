@@ -1,41 +1,49 @@
 #!/usr/bin/env python3
-"""Test MCP Server stdio communication by sending JSON-RPC messages."""
-import sys
-import os
+"""Test the optional MCP front end over stdio JSON-RPC.
+
+The CLI in wf.py is the primary interface; this test only proves the MCP
+wrapper keeps working and exposes every query the CLI has.
+"""
 import json
+import os
 import subprocess
+import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+EXPECTED_TOOLS = {
+    "load_waveform", "close_session", "check_environment", "waveform_info",
+    "list_signals", "read_values", "watch_signals", "find_edges",
+    "find_transactions", "analyze_axi", "check_protocol", "analyze_clock",
+    "signal_activity", "render_ascii_wave", "diff_waveforms",
+}
 
 
 def send_jsonrpc(proc, method, params=None, msg_id=1):
-    """Send a JSON-RPC request and return the response.
-
-    MCP 2.x stdio uses newline-delimited JSON (one JSON object per line).
-    """
-    request = {
-        "jsonrpc": "2.0",
-        "id": msg_id,
-        "method": method,
-    }
+    """Send a JSON-RPC request and return the response (newline-delimited)."""
+    request = {"jsonrpc": "2.0", "id": msg_id, "method": method}
     if params is not None:
         request["params"] = params
 
-    msg = json.dumps(request) + "\n"
-    proc.stdin.write(msg)
+    proc.stdin.write(json.dumps(request) + "\n")
     proc.stdin.flush()
 
-    # Read response line (newline-delimited JSON)
-    response_line = proc.stdout.readline()
-    if not response_line:
-        # Check if process died
+    line = proc.stdout.readline()
+    if not line:
         if proc.poll() is not None:
-            stderr = proc.stderr.read()
-            print(f"  [DEBUG] Process exited with code {proc.returncode}")
-            print(f"  [DEBUG] stderr: {stderr}")
+            print(f"  [DEBUG] process exited with {proc.returncode}")
+            print(f"  [DEBUG] stderr: {proc.stderr.read()}")
         return None
-    return json.loads(response_line)
+    return json.loads(line)
+
+
+def call(proc, name, arguments, msg_id):
+    """Call one tool and return the decoded payload."""
+    resp = send_jsonrpc(proc, "tools/call",
+                        {"name": name, "arguments": arguments}, msg_id=msg_id)
+    assert resp is not None, f"{name}: no response"
+    assert "result" in resp, f"{name}: {resp}"
+    payload = json.loads(resp["result"]["content"][0]["text"])
+    return payload
 
 
 def main():
@@ -44,155 +52,126 @@ def main():
     mcp_script = os.path.join(project_root, "src", "waveform_mcp", "server.py")
     test_vcd = os.path.join(script_dir, "test_waveform.vcd")
 
-    print("Starting MCP Server...")
+    print("Starting MCP server...")
     proc = subprocess.Popen(
         [sys.executable, mcp_script],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, bufsize=1,
     )
 
     try:
-        # Give server time to start
-        time.sleep(3)
-
-        # Check if server is still running
+        time.sleep(2)
         if proc.poll() is not None:
-            stderr = proc.stderr.read()
-            print(f"Server exited immediately with code {proc.returncode}")
-            print(f"stderr: {stderr}")
-            return
+            print(f"Server exited immediately: {proc.returncode}")
+            print(proc.stderr.read())
+            return 1
 
-        # 1. Initialize
-        print("\n=== Test 1: Initialize ===")
+        print("\n=== Test 1: initialize")
         resp = send_jsonrpc(proc, "initialize", {
             "protocolVersion": "2025-03-26",
             "capabilities": {},
-            "clientInfo": {"name": "test-client", "version": "1.0"}
+            "clientInfo": {"name": "test-client", "version": "1.0"},
         }, msg_id=1)
-        print(f"  Response: {json.dumps(resp, indent=2)[:500]}")
-        assert resp is not None
-        assert "result" in resp
+        assert resp and "result" in resp
+        proc.stdin.write(json.dumps(
+            {"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        proc.stdin.flush()
         print("  PASS")
 
-        # Send initialized notification (newline-delimited JSON)
-        notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
-        proc.stdin.write(notif)
-        proc.stdin.flush()
-
-        # 2. List tools
-        print("\n=== Test 2: List Tools ===")
+        print("\n=== Test 2: tools/list")
         resp = send_jsonrpc(proc, "tools/list", {}, msg_id=2)
         tools = resp["result"]["tools"]
-        print(f"  Total tools: {len(tools)}")
+        names = {t["name"] for t in tools}
+        print(f"  {len(tools)} tools: {sorted(names)}")
+        assert len(tools) == 15, f"expected 15 tools, got {len(tools)}"
+        assert names == EXPECTED_TOOLS, names ^ EXPECTED_TOOLS
         for t in tools:
-            print(f"    - {t['name']}")
-        assert len(tools) == 32
+            assert t["inputSchema"]["type"] == "object", t["name"]
         print("  PASS")
 
-        # 3. Load waveform
-        print("\n=== Test 3: Load Waveform ===")
-        resp = send_jsonrpc(proc, "tools/call", {
-            "name": "load_waveform",
-            "arguments": {"path": test_vcd, "use_cache": False}
-        }, msg_id=3)
-        print(f"  Response: {json.dumps(resp, indent=2)[:500]}")
-        assert "result" in resp
-        content = resp["result"]["content"]
-        assert len(content) > 0
-        text_content = content[0]["text"]
-        data = json.loads(text_content)
+        print("\n=== Test 3: load_waveform")
+        data = call(proc, "load_waveform",
+                    {"path": test_vcd, "use_cache": False}, 3)
+        print(f"  {data['signal_count']} signals, backend={data['backend']}, "
+              f"max={data['max_time_ps']}ps")
         assert data["signal_count"] == 8
-        print(f"  Loaded {data['signal_count']} signals, max_time={data['max_time_ps']}ps")
+        assert data["backend"] == "vcd"
+        assert data["max_time_ps"] == 1150
         print("  PASS")
 
-        # 4. Search signals
-        print("\n=== Test 4: Search Signals ===")
-        resp = send_jsonrpc(proc, "tools/call", {
-            "name": "search_signals",
-            "arguments": {"pattern": "valid"}
-        }, msg_id=4)
-        content = resp["result"]["content"]
-        data = json.loads(content[0]["text"])
-        print(f"  Matches for 'valid': {data['matches']}")
-        assert len(data["matches"]) >= 2
+        print("\n=== Test 4: list_signals (search mode)")
+        data = call(proc, "list_signals", {"match": "valid"}, 4)
+        names = [row["name"] for row in data["signals"]]
+        print(f"  matches: {names}")
+        assert "tb.dut.valid_out" in names and len(names) >= 2
         print("  PASS")
 
-        # 5. Snapshot
-        print("\n=== Test 5: Snapshot ===")
-        resp = send_jsonrpc(proc, "tools/call", {
-            "name": "snapshot",
-            "arguments": {"time_ps": 450, "signals": ["valid_out", "result"]}
-        }, msg_id=5)
-        content = resp["result"]["content"]
-        data = json.loads(content[0]["text"])
-        print(f"  Time: {data['time_ps']}ps")
-        print(f"  valid_out: {data['signals']['valid_out']}")
-        print(f"  result: {data['signals']['result']}")
-        assert data["signals"]["valid_out"]["value"] == "1"
-        assert data["signals"]["result"]["hex"] == "0x0000000FA"
+        print("\n=== Test 5: read_values (snapshot)")
+        data = call(proc, "read_values",
+                    {"signals": ["valid_out", "result"], "at": ["450ps"]}, 5)
+        snap = data["snapshots"][0]
+        print(f"  {snap['time_ps']}ps valid_out={snap['signals']['tb.dut.valid_out']['dec']} "
+              f"result={snap['signals']['tb.dut.result']['hex']}")
+        assert snap["signals"]["tb.dut.valid_out"]["dec"] == 1
+        assert snap["signals"]["tb.dut.result"]["hex"] == "0x0000000FA"
         print("  PASS")
 
-        # 6. Find transactions
-        print("\n=== Test 6: Find Transactions ===")
-        resp = send_jsonrpc(proc, "tools/call", {
-            "name": "find_transactions",
-            "arguments": {
-                "valid_signal": "valid_out",
-                "data_signals": ["result", "mode"],
-                "ready_signal": "ready_in",
-                "max_n": 5
-            }
-        }, msg_id=6)
-        content = resp["result"]["content"]
-        data = json.loads(content[0]["text"])
+        print("\n=== Test 6: find_transactions")
+        data = call(proc, "find_transactions", {
+            "valid": "valid_out", "data": ["result", "mode"],
+            "ready": "ready_in", "max_n": 5, "burst": True,
+        }, 6)
         txs = data["transactions"]
-        print(f"  Found {len(txs)} transactions")
-        for tx in txs:
-            print(f"    [{tx['index']}] {tx['start_time_ns']:.1f}ns "
-                  f"complete={tx['complete']} result={tx['data']['result'].get('hex', '?')}")
+        print(f"  {len(txs)} transactions, stats={data['stats']}")
         assert len(txs) == 2
+        assert data["stats"]["count"] == 2
         print("  PASS")
 
-        # 7. ASCII waveform
-        print("\n=== Test 7: ASCII Waveform ===")
-        resp = send_jsonrpc(proc, "tools/call", {
-            "name": "render_ascii_waveform",
-            "arguments": {
-                "signals": ["clk", "valid_out"],
-                "time_start": 300,
-                "time_end": 600,
-                "width": 50
-            }
-        }, msg_id=7)
-        content = resp["result"]["content"]
-        data = json.loads(content[0]["text"])
-        print(data["waveform"])
-        assert "waveform" in data
+        print("\n=== Test 7: watch_signals (time window, any signal)")
+        data = call(proc, "watch_signals", {
+            "signals": ["valid_out", "result"],
+            "window": ["300ps", "700ps"],
+            "max_events": 10, "trigger_on": "any",
+        }, 7)
+        print(f"  count={data['count']} events={len(data['events'])}")
+        assert data["count"] == len(data["events"]) > 0
+        assert all(300 <= e["time_ps"] <= 700 for e in data["events"])
         print("  PASS")
 
-        # 8. Unload
-        print("\n=== Test 8: Unload Waveform ===")
-        resp = send_jsonrpc(proc, "tools/call", {
-            "name": "unload_waveform",
-            "arguments": {}
-        }, msg_id=8)
-        content = resp["result"]["content"]
-        data = json.loads(content[0]["text"])
-        print(f"  Status: {data['status']}")
-        assert data["status"] == "unloaded"
+        print("\n=== Test 8: render_ascii_wave")
+        data = call(proc, "render_ascii_wave", {
+            "signals": ["clk", "valid_out"],
+            "from_time": "300ps", "to_time": "600ps", "width": 50,
+        }, 8)
+        print(data["drawing"])
+        assert "clk" in data["drawing"]
+        print("  PASS")
+
+        print("\n=== Test 9: bad signal name gives a structured error")
+        data = call(proc, "read_values", {"signals": ["no_such_signal"]}, 9)
+        print(f"  {data}")
+        entry = data["snapshots"][0]["signals"]["no_such_signal"]
+        assert "error" in entry and "not found" in entry["error"]
+        print("  PASS")
+
+        print("\n=== Test 10: close_session")
+        data = call(proc, "close_session", {}, 10)
+        print(f"  {data}")
+        assert data["closed"]
         print("  PASS")
 
         print("\n" + "=" * 60)
-        print("ALL MCP COMMUNICATION TESTS PASSED")
+        print("ALL MCP TESTS PASSED")
         print("=" * 60)
+        return 0
 
     finally:
         proc.terminate()
-        proc.wait(timeout=5)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

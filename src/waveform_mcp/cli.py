@@ -1,503 +1,596 @@
 #!/usr/bin/env python3
 """
-AI-Friendly Waveform Debug Tool for Verilog Simulation.
+Command-line front end: one subcommand per question, JSON on stdout.
 
-Refactored to use waveform_core.WaveformSession as the backend.
-Original CLI interface is preserved for backward compatibility.
+This is what the accompanying Skill teaches an agent to call. Each command
+answers one question a debug session actually asks ("what is this signal at
+this time", "where did the AXI write burst go wrong") instead of mirroring
+the library's method list one-to-one.
 
-Commands:
-  --list-signals [--pattern <kw>]    List all signals in VCD/FSDB
-  --watch [sigs] --time <ps>         Snapshot: dump signal values at time
-  --watch [sigs] --trigger <sig>     Time-series: track on trigger rising edge
-  --watch [sigs] -n N                Time-series: track on first signal changes
-  --watch                             Auto-discover snapshot at simulation end
+Reads VCD on any machine (pure stdlib) and FSDB through Verdi NPI when it is
+available; `doctor` reports which reader this machine will use.
 
-New commands:
-  --transactions <valid> --data <sigs> [--ready <sig>] -n N
-                                      Find valid-ready transactions
-  --ascii <sigs> --time <start-end>  Render ASCII waveform diagram
-  --cache                             Enable pickle cache for fast reload
-
-Examples:
-  python3 debug_waveform.py --vcd waveform.vcd --list-signals
-  python3 debug_waveform.py --vcd waveform.vcd --watch result mode --time 95000 --json
-  python3 debug_waveform.py --vcd waveform.vcd --watch result,mode --trigger valid -n 20
-  python3 debug_waveform.py --vcd waveform.fsdb --transactions valid_out --data result mode --ready ready_in -n 5
-  python3 debug_waveform.py --vcd waveform.vcd --ascii valid_out ready_in result --time 90000-100000
-  python3 debug_waveform.py --vcd huge.vcd --cache --watch result --time 95000
+Every command prints JSON unless --text is passed. Failures print a one-line
+JSON object on stderr and exit with code 2, never a traceback.
 """
 
-import sys
-import os
-import json
 import argparse
-from pathlib import Path
+import json
+import os
+import platform
+import sys
+from typing import Any, Dict, List, Optional
 
-# Ensure local imports work regardless of CWD
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from .core import WaveformSession, coerce_time_to_ps
+from . import backends
 
-from waveform_mcp.core import (
-    WaveformSession,
-    auto_discover_signals,
-    value_to_hex,
-    format_signal_value,
-    DEBUG_HINTS,
-)
-
-
-def log(msg: str):
-    """Print diagnostic message to stderr (keeps stdout clean for JSON output)."""
-    print(msg, file=sys.stderr)
-
-
-def find_waveform_file(given_path: str) -> str:
-    """Find waveform file, trying given path then common locations."""
-    if os.path.exists(given_path):
-        return given_path
-
-    candidates = [
-        given_path,
-        'waveform.vcd',
-        '../waveform.vcd',
-        '../../waveform.vcd',
-        'flow/sim/waveform.vcd',
-        'sim/waveform.vcd',
-        'waveform.fsdb',
-        '../waveform.fsdb',
-        '../../waveform.fsdb',
-    ]
-    for loc in candidates:
-        if os.path.exists(loc):
-            return loc
-
-    return None
+COMMANDS = [
+    "doctor", "info", "signals", "value", "watch", "edges", "transactions",
+    "axi", "protocol", "clock", "activity", "ascii", "diff",
+]
 
 
 # ---------------------------------------------------------------------------
-# Output formatters (preserve original human-readable format)
+# Helpers
 # ---------------------------------------------------------------------------
 
-def print_list_signals(session: WaveformSession, pattern: str = None):
-    """Print all available signals (original format)."""
-    signals = session.list_signals(pattern=pattern)
-    info = session.info()
-
-    print(f"\nAvailable Signals ({len(signals)} total):")
-    print("=" * 60)
-
-    for sig in signals:
-        print(f"  {sig['name']:<40} width={sig['width']:<3} changes={sig['change_count']}")
-
-    print(f"\nTotal signals: {len(signals)}")
-    print(f"Simulation time: {info['max_time_ps']} {info['timescale']}")
-
-
-def print_snapshot(session: WaveformSession, events: list, time_ps: int,
-                   title: str = "Snapshot", extra_lines: list = None):
-    """Print snapshot output (original human-readable format)."""
-    if not events:
-        print("No data")
+def _emit(payload: Any, text: Optional[str] = None, text_mode: bool = False) -> None:
+    """Print human text when asked for it, otherwise JSON."""
+    if text_mode and text is not None:
+        print(text)
         return
-
-    e = events[0]
-    print(f"\n{'=' * 70}")
-    print(f"  {title} at t={time_ps} ps ({time_ps/1000:.1f} ns)")
-    print(f"{'=' * 70}")
-
-    common_keys = {'clk', 'rst_n', 'mode', 'valid_in', 'valid_out', 'result', 'idle', 'a', 'b'}
-    internals = {}
-    commons = {}
-
-    for sig, sval in e['signals'].items():
-        if sig in common_keys:
-            commons[sig] = sval
-        else:
-            internals[sig] = sval
-
-    if commons:
-        print(f"\n--- System Ports ---")
-        for sig, sval in commons.items():
-            v = sval.get('hex', sval.get('value', 'N/A'))
-            print(f"  {sig:<25} = {v}")
-
-    if internals:
-        print(f"\n--- Module Internals ---")
-        for sig, sval in internals.items():
-            v = sval.get('hex', sval.get('value', 'N/A'))
-            print(f"  {sig:<25} = {v}")
-
-    if extra_lines:
-        print(f"\n--- Result Timeline ---")
-        for item in extra_lines:
-            print(item)
+    print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
 
 
-def print_timeseries(events: list, watch_list: list, trigger: str = None, max_events: int = 10):
-    """Print time-series output (original human-readable format)."""
-    if not events:
-        print("No matching events found")
-        return
-
-    trigger_info = f"triggered by {trigger}" if trigger else f"on {watch_list[0]} changes"
-    print(f"\n=== Signal Watch ({', '.join(watch_list)}) {trigger_info} ===")
-    print(f"Found {len(events)} events (showing last {max_events}):")
-
-    for i, e in enumerate(events):
-        print(f"\n  [{i+1}] t={e['time_ns']:>10.1f}ns")
-        for sig, sval in e['signals'].items():
-            if 'hex' in sval:
-                print(f"      {sig:<45} = {sval['hex']}  (bin: {sval['bin']})")
-            else:
-                print(f"      {sig:<45} = {sval.get('value', 'N/A')}")
-
-
-def print_transactions(transactions: list, valid_signal: str, ready_signal: str = None):
-    """Print transaction analysis output."""
-    if not transactions:
-        print("No transactions found")
-        return
-
-    print(f"\n{'=' * 70}")
-    print(f"  Transaction Analysis (valid={valid_signal}"
-          f"{', ready=' + ready_signal if ready_signal else ''})")
-    print(f"  Found {len(transactions)} transactions")
-    print(f"{'=' * 70}")
-
-    for tx in transactions:
-        status = "OK" if tx['complete'] else "INCOMPLETE"
-        print(f"\n  [{tx['index']}] t={tx['start_time_ns']:>10.1f}ns "
-              f"-> {tx['end_time_ns']:>10.1f}ns "
-              f"(dur={tx['duration_ns']:.1f}ns) [{status}]")
-        for sig, sval in tx['data'].items():
-            if 'hex' in sval:
-                print(f"      {sig:<40} = {sval['hex']}  (bin: {sval['bin']})")
-            else:
-                print(f"      {sig:<40} = {sval.get('value', 'N/A')}")
-
-
-def print_ascii_waveform(waveform_str: str, signals: list, time_start: int, time_end: int):
-    """Print ASCII waveform."""
-    print(f"\nASCII Waveform: {', '.join(signals)}")
-    print(f"Time range: {time_start}ps - {time_end}ps ({time_start/1000:.1f}ns - {time_end/1000:.1f}ns)")
-    print("=" * 90)
-    print(waveform_str)
-    print("=" * 90)
-
-
-# ---------------------------------------------------------------------------
-# Legacy probe mode (original --signals + --time behavior)
-# ---------------------------------------------------------------------------
-
-def legacy_probe(session: WaveformSession, signal_list: list, probe_time: int, as_json: bool):
-    """Original legacy probe behavior."""
-    print(f"\nSignal values at t={probe_time} ps ({probe_time/1000:.1f} ns):")
-    print("=" * 60)
-
-    results = {}
-    for sig in signal_list:
-        full = session.resolve_signal(sig)
-        if full is None:
-            print(f"  {sig:<50} = N/A")
-            results[sig] = None
-            continue
-
-        from waveform_mcp.core import binary_search_value
-        vcd = session._vcd
-        val = binary_search_value(vcd.signals[full], probe_time)
-        width = vcd.signal_widths.get(full, len(val) if val else 0)
-
-        if val is not None:
-            if all(c in '01' for c in val) and len(val) > 1:
-                hex_val = value_to_hex(val)
-                decimal = int(val, 2) if width <= 64 else None
-                print(f"  {sig:<50} = bin={val}  hex={hex_val}" +
-                      (f"  dec={decimal}" if decimal is not None else ""))
-                results[sig] = {'binary': val, 'hex': hex_val, 'decimal': decimal, 'width': width}
-            else:
-                print(f"  {sig:<50} = {val}")
-                results[sig] = {'value': val}
-        else:
-            print(f"  {sig:<50} = N/A")
-            results[sig] = None
-
-    if as_json:
-        print(json.dumps(results, indent=2, default=str))
-
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-
-def main():
-    parser = argparse.ArgumentParser(
-        description='AI-Friendly Waveform Debug Tool — universal signal watch',
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  %(prog)s --vcd waveform.vcd --list-signals
-  %(prog)s --vcd waveform.vcd --list-signals --pattern valid
-  %(prog)s --vcd waveform.vcd --watch result,mode --time 9500 --json
-  %(prog)s --vcd waveform.vcd --watch --time 9500 --json
-  %(prog)s --vcd waveform.vcd --watch
-  %(prog)s --vcd waveform.vcd --watch result,mode --trigger valid -n 20
-  %(prog)s --vcd waveform.vcd --watch error
-  %(prog)s --vcd waveform.vcd --watch valid result --time 95000-97500
-  %(prog)s --vcd waveform.vcd --transactions valid_out --data result mode --ready ready_in -n 5
-  %(prog)s --vcd waveform.vcd --ascii valid_out ready_in result --time 90000-100000
-  %(prog)s --vcd waveform.fsdb --watch result --time 95000
-  %(prog)s --vcd huge.vcd --cache --watch result --time 95000
-        """
+def _open(args) -> WaveformSession:
+    prefer = None if getattr(args, "backend", "auto") == "auto" else args.backend
+    return WaveformSession(
+        args.file,
+        use_cache=not getattr(args, "no_cache", False),
+        backend=prefer,
     )
 
-    # File input
-    parser.add_argument('--vcd', default='../../waveform.vcd',
-                        help='Path to VCD or FSDB waveform file')
-    parser.add_argument('--cache', action='store_true',
-                        help='Enable pickle cache for fast reload of large files')
-    parser.add_argument('--no-cache', action='store_true',
-                        help='Disable cache, force re-parse')
-    parser.add_argument('--fsdb2vcd', type=str, default=None,
-                        help='Path to fsdb2vcd executable (auto-detected if not set)')
 
-    # Legacy signal probe
-    parser.add_argument('--signals', nargs='*', default=[],
-                        help='Signal names to probe (legacy, space-separated)')
+def _ns(ps: Any) -> Optional[float]:
+    if ps is None:
+        return None
+    return round(ps / 1000.0, 4)
 
-    # Time
-    parser.add_argument('--time', type=str, default=None,
-                        help='Timestamp in ps, or time window as START-END (e.g., 95000-97500). '
-                             'Single value: snapshot at that time. '
-                             'Window: trace all changes within [START, END].')
 
-    # List signals
-    parser.add_argument('--list-signals', action='store_true',
-                        help='List all available signals')
-    parser.add_argument('--pattern', type=str, default=None,
-                        help='Filter signals by name pattern (used with --list-signals)')
+def _parse_window(value):
+    """Parse a time window into (start_ps, end_ps).
 
-    # Watch mode (universal)
-    parser.add_argument('--watch', nargs='*', default=None,
-                        help='Signal names (space-separated) to watch. '
-                             'With --time <ps> -> snapshot at that time. '
-                             'With --time START-END -> time-windowed trace. '
-                             'Without --time -> time-series or free-running. '
-                             'Use --watch alone (no signal list) for auto-discover.')
-    parser.add_argument('--trigger', type=str, default=None,
-                        help='Trigger signal: only report on rising edge (0->1).')
-    parser.add_argument('-n', '--max-events', type=int, default=10,
-                        help='Max events in time-series / transactions mode (default: 10)')
+    Accepts one string with a dash ("100ns-2us") or two separate values
+    (["100ns", "2us"]). Returns (None, None) when absent.
+    """
+    if not value:
+        return None, None
+    if isinstance(value, (list, tuple)):
+        if len(value) == 2:
+            return coerce_time_to_ps(value[0]), coerce_time_to_ps(value[1])
+        if len(value) == 1:
+            value = value[0]
+        else:
+            raise ValueError(
+                f"expected START END or START-END, got {len(value)} values: {value}")
+    if "-" not in value:
+        raise ValueError(f"expected START END or START-END, got {value!r}")
+    left, right = value.split("-", 1)
+    return coerce_time_to_ps(left), coerce_time_to_ps(right)
 
-    # Transaction analysis (new)
-    parser.add_argument('--transactions', type=str, default=None, metavar='VALID_SIGNAL',
-                        help='Find valid-ready transactions. Specify the valid signal name.')
-    parser.add_argument('--data', nargs='*', default=[], metavar='SIGNAL',
-                        help='Data signals to capture at each transaction start (with --transactions)')
-    parser.add_argument('--ready', type=str, default=None, metavar='READY_SIGNAL',
-                        help='Ready signal name for transaction completion (with --transactions)')
 
-    # ASCII waveform (new)
-    parser.add_argument('--ascii', nargs='*', default=None, metavar='SIGNAL',
-                        help='Render ASCII waveform diagram for the given signals. '
-                             'Use with --time START-END to specify time range.')
-    parser.add_argument('--width', type=int, default=80,
-                        help='Width of ASCII waveform in characters (default: 80)')
+def _val(v: Dict[str, Any]) -> str:
+    """Short printable form of one snapshot entry."""
+    if "error" in v:
+        return f"<{v['error']}>"
+    return v.get("hex") or v.get("bin") or "?"
 
-    # Output
-    parser.add_argument('--json', action='store_true',
-                        help='Output results as JSON (diagnostic info goes to stderr)')
 
-    args = parser.parse_args()
+def _add_common(sp, needs_file: bool = True) -> None:
+    if needs_file:
+        sp.add_argument("file", help="waveform file (.vcd, or .fsdb when Verdi is present)")
+    sp.add_argument("--backend", choices=["auto", "vcd", "npi"], default="auto",
+                    help="force a reader (default: auto by extension and availability)")
+    sp.add_argument("--no-cache", action="store_true",
+                    help="skip the VCD pickle cache")
+    sp.add_argument("--text", action="store_true", help="human-readable output instead of JSON")
 
-    # --- Find and load waveform ---
-    vcd_path = find_waveform_file(args.vcd)
-    if vcd_path is None:
-        log(f"Error: Waveform file not found at {args.vcd}")
-        sys.exit(1)
 
-    use_cache = args.cache and not args.no_cache
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
 
-    log(f"Loading waveform: {vcd_path}")
-    if use_cache:
-        log("Cache enabled")
+def cmd_doctor(args) -> int:
+    from .backends import npi as npi_backend
 
+    report: Dict[str, Any] = {
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "cwd": os.getcwd(),
+        "env": {
+            "VERDI_HOME": os.environ.get("VERDI_HOME"),
+            "NOVAS_HOME": os.environ.get("NOVAS_HOME"),
+        },
+        "backends": backends.availability_report(),
+        "npi_api": (npi_backend.api_report() if args.dump_api
+                    else {"importable": npi_backend.available(),
+                          "hint": "pass --dump-api for the full NPI surface"}),
+    }
+    if args.sample:
+        from time import perf_counter
+        t0 = perf_counter()
+        try:
+            session = WaveformSession(args.sample, use_cache=False)
+            elapsed = perf_counter() - t0
+            info = session.info()
+            report["sample"] = {
+                "path": args.sample,
+                "load_seconds": round(elapsed, 3),
+                "backend": info.get("backend"),
+                "signals": info.get("signal_count"),
+                "max_time_ns": info.get("max_time_ns"),
+                "materialized_signals": info.get("materialized_signals"),
+            }
+            session.unload()
+        except Exception as exc:  # noqa: BLE001 - a broken sample must not hide the report
+            report["sample"] = {"path": args.sample, "error": str(exc)}
+
+    text = (f"python {report['python']} on {report['platform']}\n"
+            f"VERDI_HOME={report['env']['VERDI_HOME']}\n"
+            f"vcd reader: {report['backends']['vcd']['available']}\n"
+            f"npi reader: {report['backends']['npi']['available']}"
+            f"  ({report['backends']['npi'].get('note', '')})")
+    _emit(report, text, args.text)
+    return 0
+
+
+def cmd_info(args) -> int:
+    session = _open(args)
     try:
-        session = WaveformSession(vcd_path, use_cache=use_cache,
-                                  fsdb2vcd_path=args.fsdb2vcd)
-    except Exception as e:
-        log(f"Error loading waveform: {e}")
-        sys.exit(1)
+        payload = session.info()
+        payload["modules"] = session.list_modules()[:200]
+        text = (f"{payload['path']}\n"
+                f"backend={payload.get('backend')} format={payload.get('source_format')}\n"
+                f"signals={payload['signal_count']} modules={payload['module_count']}\n"
+                f"time=0..{payload['max_time_ns']}ns timescale={payload['timescale']}")
+        _emit(payload, text, args.text)
+    finally:
+        session.unload()
+    return 0
 
-    info = session.info()
-    log(f"Loaded: {info['signal_count']} signals, "
-        f"{info['max_time_ps']} {info['timescale']} max time, "
-        f"format={info['source_format']}")
 
-    # --- Parse --time ---
-    snap_time = None
-    time_window = None
-    if args.time is not None:
-        time_str = args.time.strip()
-        if '-' in time_str:
-            parts = time_str.split('-')
-            try:
-                t_start, t_end = int(parts[0]), int(parts[1])
-                time_window = [min(t_start, t_end), max(t_start, t_end)]
-            except ValueError:
-                log(f"Error: invalid time window format '{time_str}', expected START-END")
-                sys.exit(1)
+def cmd_signals(args) -> int:
+    session = _open(args)
+    try:
+        if args.match:
+            names = session.search_signals(
+                args.match, match_mode=args.mode,
+                exclude_constants=not args.keep_constants)
+            rows = [{"name": n, "width": session.signal_width(n)} for n in names]
         else:
-            try:
-                snap_time = int(time_str)
-            except ValueError:
-                log(f"Error: invalid time value '{time_str}'")
-                sys.exit(1)
+            rows = session.list_signals(module=args.module)
+        total = len(rows)
+        rows = rows[: args.limit] if args.limit else rows
+        payload = {"count": total, "returned": len(rows), "signals": rows}
+        text = "\n".join(f"{r['name']}  (w={r.get('width')})" for r in rows) or "(no match)"
+        _emit(payload, text, args.text)
+    finally:
+        session.unload()
+    return 0
 
-    # --- list-signals ---
-    if args.list_signals:
-        if args.json:
-            signals = session.list_signals(pattern=args.pattern)
-            print(json.dumps({"signals": signals, "count": len(signals)}, indent=2, default=str))
+
+def cmd_value(args) -> int:
+    session = _open(args)
+    try:
+        names = [session.resolve_signal(s) or s for s in args.signal]
+        if args.all:
+            payload = {"signals": [
+                {"signal": name, "changes": session.change_list(name, limit=args.limit)}
+                for name in names]}
+            text = "\n\n".join(
+                f"{item['signal']}  ({len(item['changes'])} changes)\n" + "\n".join(
+                    f"  {_ns(c['time_ps'])}ns  {c.get('hex') or c.get('bin')}"
+                    for c in item["changes"])
+                for item in payload["signals"])
         else:
-            print_list_signals(session, args.pattern)
-        return
+            times = args.at or [f"{session.info()['max_time_ns']}ns"]
+            payload = {"snapshots": []}
+            for t in times:
+                snap = session.snapshot(coerce_time_to_ps(t), names)
+                snap["requested_time"] = str(t)
+                payload["snapshots"].append(snap)
+            lines = []
+            for snap in payload["snapshots"]:
+                lines.append(f"@ {snap['time_ns']}ns")
+                for name, v in snap["signals"].items():
+                    lines.append(f"  {name} = {_val(v)}")
+            text = "\n".join(lines)
+            looked_up = [v for snap in payload["snapshots"]
+                         for v in snap["signals"].values()]
+            if looked_up and all("error" in v for v in looked_up):
+                # every name was wrong: that is a caller mistake, not an answer
+                raise ValueError("; ".join(sorted({v["error"] for v in looked_up})))
+        _emit(payload, text, args.text)
+    finally:
+        session.unload()
+    return 0
 
-    # --- transactions mode (new) ---
-    if args.transactions is not None:
-        data_signals = args.data if args.data else ['result']
-        transactions = session.find_transactions(
-            args.transactions, data_signals,
-            ready_signal=args.ready, max_n=args.max_events
+
+def cmd_watch(args) -> int:
+    session = _open(args)
+    try:
+        names = [session.resolve_signal(s) or s for s in args.signal]
+        window = _parse_window(args.window) if args.window else None
+        events = session.watch_signals(
+            names,
+            trigger=session.resolve_signal(args.trigger) if args.trigger else None,
+            time_window=window,
+            max_events=args.max,
+            trigger_on=args.trigger_on,
         )
-        if args.json:
-            print(json.dumps({"transactions": transactions, "count": len(transactions)},
-                             indent=2, default=str))
+        payload = {"count": len(events), "events": events}
+        head = "time(ns)   " + "  ".join(names) + "   triggered_by"
+        lines = [head]
+        for ev in events:
+            cells = "  ".join(_val(ev["signals"].get(n, {})) for n in names)
+            lines.append(f"{ev['time_ns']:<10} {cells}   {ev.get('triggered_by', '-')}")
+        _emit(payload, "\n".join(lines), args.text)
+    finally:
+        session.unload()
+    return 0
+
+
+def cmd_edges(args) -> int:
+    session = _open(args)
+    try:
+        name = session.resolve_signal(args.signal) or args.signal
+        edges = session.find_edges(name, edge=args.edge, max_n=args.scan)
+        if args.window:
+            lo, hi = _parse_window(args.window)
         else:
-            print_transactions(transactions, args.transactions, args.ready)
-        return
+            lo = coerce_time_to_ps(args.from_time) if args.from_time else None
+            hi = coerce_time_to_ps(args.to_time) if args.to_time else None
+        if lo is not None:
+            edges = [e for e in edges if e["time_ps"] >= lo]
+        if hi is not None:
+            edges = [e for e in edges if e["time_ps"] <= hi]
+        edges = edges[: args.limit]
+        payload = {"signal": name, "count": len(edges), "edges": edges}
+        text = "\n".join(f"{e['time_ns']}ns  {e['edge']}  {e['from_value']}->{e['to_value']}"
+                         for e in edges) or "(no edges in range)"
+        _emit(payload, text, args.text)
+    finally:
+        session.unload()
+    return 0
 
-    # --- ascii waveform mode (new) ---
-    if args.ascii is not None:
-        signals = args.ascii if args.ascii else ['valid_out', 'result']
-        if time_window is None:
-            # Default: last 10% of simulation
-            default_end = info['max_time_ps']
-            default_start = int(default_end * 0.9)
-            time_window = [default_start, default_end]
 
-        waveform_str = session.render_ascii(
-            signals, time_window[0], time_window[1], width=args.width
-        )
-        if args.json:
-            print(json.dumps({
-                "waveform": waveform_str,
-                "signals": signals,
-                "time_start": time_window[0],
-                "time_end": time_window[1],
-            }, indent=2, default=str))
+def cmd_transactions(args) -> int:
+    session = _open(args)
+    try:
+        valid = session.resolve_signal(args.valid) or args.valid
+        ready = (session.resolve_signal(args.ready) or args.ready) if args.ready else None
+        data = [session.resolve_signal(d) or d for d in (args.data or [])]
+        txs = session.find_transactions(valid, data, ready_signal=ready, max_n=args.max)
+        payload: Dict[str, Any] = {
+            "valid": valid, "ready": ready, "count": len(txs), "transactions": txs,
+        }
+        if args.burst:
+            payload["bursts"] = session.aggregate_bursts(txs)
+            payload["stats"] = session.transaction_stats(txs)
+
+        lines = [f"{len(txs)} transactions on {valid}"
+                 + (f" (ready {ready})" if ready else "")]
+        for tx in txs:
+            captured = "  ".join(f"{k.split('.')[-1]}={_val(v)}" for k, v in tx["data"].items())
+            lines.append(f"  [{tx['index']}] {tx['start_time_ns']}ns -> {tx['end_time_ns']}ns "
+                         f"({tx['duration_ns']}ns) complete={tx['complete']}  {captured}")
+        if args.burst:
+            st = payload["stats"]
+            lines.append(f"  burst length min/avg/max = "
+                         f"{st.get('beat_min')}/{st.get('beat_avg')}/{st.get('beat_max')} beats, "
+                         f"gap avg {st.get('gap_avg_ns')}ns")
+        _emit(payload, "\n".join(lines), args.text)
+    finally:
+        session.unload()
+    return 0
+
+
+def cmd_axi(args) -> int:
+    session = _open(args)
+    try:
+        if args.prefix:
+            payload = session.analyze_axi_channel(args.prefix, max_n=args.max)
         else:
-            print_ascii_waveform(waveform_str, signals, time_window[0], time_window[1])
-        return
+            payload = {}
+            if args.channel in ("write", "all"):
+                payload["write"] = session.analyze_axi_write(max_n=args.max)
+            if args.channel in ("read", "all"):
+                payload["read"] = session.analyze_axi_read(max_n=args.max)
 
-    # --- watch mode (universal) ---
-    if args.watch is not None:
-        watch_list = args.watch  # list, e.g. ['valid', 'result']
+        lines = []
+        for chan in ("write", "read"):
+            block = payload.get(chan)
+            if not block:
+                continue
+            rows = block.get("transfers") or block.get("bursts") or []
+            lines.append(f"{chan}: {len(rows)} transfers")
+            for row in rows[: args.max]:
+                total = row.get("latency_total_ns")
+                lines.append(
+                    f"  [{row.get('index')}] addr={row.get('addr')} "
+                    f"len={row.get('aw_len', row.get('ar_len'))} beats={row.get('beat_count')} "
+                    f"bytes={row.get('bytes')} total={total}ns complete={row.get('complete')}")
+        _emit(payload, "\n".join(lines) or "(nothing to report)", args.text)
+    finally:
+        session.unload()
+    return 0
 
-        if snap_time is not None:
-            # === Snapshot mode ===
-            use_time = snap_time if snap_time else info['max_time_ps']
 
-            if not watch_list:
-                # Auto-discover
-                from waveform_mcp.core import detect_mode_at_time
-                mode_bit = detect_mode_at_time(session, use_time)
-                discovered = auto_discover_signals(session, mode_bit)
-                resolved_override = {sig.split('.')[-1]: sig for sig in discovered}
-            else:
-                resolved_override = {}
-                for name in watch_list:
-                    full = session.resolve_signal(name)
-                    if full:
-                        resolved_override[name] = full
-
-            if not resolved_override:
-                log("No signals to snapshot")
-                return
-
-            # Build snapshot
-            watch_vals = {}
-            for short_name, full_path in resolved_override.items():
-                from waveform_mcp.core import binary_search_value
-                vcd = session._vcd
-                val = binary_search_value(vcd.signals[full_path], use_time)
-                width = vcd.signal_widths.get(full_path, len(val) if val else 0)
-                watch_vals[short_name] = format_signal_value(val, width)
-
-            events = [{
-                'time_ps': use_time,
-                'time_ns': use_time / 1000.0,
-                'signals': watch_vals,
-            }]
-
-            if not args.json:
-                extra = None
-                if not args.watch:
-                    extra_lines = []
-                    for delta in [-360, -240, -120, 0]:
-                        t = use_time + delta * 1000
-                        if t < 0:
-                            continue
-                        result_sig = session.resolve_signal('result')
-                        if result_sig:
-                            from waveform_mcp.core import binary_search_value
-                            vcd = session._vcd
-                            r_val = binary_search_value(vcd.signals[result_sig], t)
-                            if r_val and all(c in '01' for c in r_val):
-                                extra_lines.append(f"  result[{t/1000:.0f}ns] = {value_to_hex(r_val)}")
-                    if extra_lines:
-                        extra = extra_lines
-
-                print_snapshot(session, events, use_time,
-                              title="Auto-discover Snapshot" if not args.watch else "Signal Snapshot",
-                              extra_lines=extra)
-            else:
-                print(json.dumps(events, indent=2, default=str))
-
-        elif time_window is not None:
-            # === Time window mode ===
-            events = session.watch_signals(
-                watch_list, trigger=None,
-                time_window=time_window, max_events=args.max_events
-            )
-            if not args.json:
-                print(f"\nTime Window: {time_window[0]}ps - {time_window[1]}ps "
-                      f"({time_window[0]/1000:.0f}-{time_window[1]/1000:.0f}ns)")
-                if not events:
-                    print("  (no events in window)")
-                else:
-                    print_timeseries(events, watch_list, args.trigger, args.max_events)
-            else:
-                print(json.dumps(events, indent=2, default=str))
-
+def cmd_protocol(args) -> int:
+    session = _open(args)
+    try:
+        if args.valid and args.ready:
+            valid = session.resolve_signal(args.valid) or args.valid
+            ready = session.resolve_signal(args.ready) or args.ready
+            violations = session.check_valid_ready_protocol(valid, ready)
+            payload = {"mode": "valid-ready", "valid": valid, "ready": ready,
+                       "count": len(violations), "violations": violations[: args.limit]}
         else:
-            # === Time-series / free-running mode ===
-            events = session.watch_signals(
-                watch_list, trigger=args.trigger,
-                time_window=None, max_events=args.max_events
-            )
-            if not args.json:
-                print_timeseries(events, watch_list, args.trigger, args.max_events)
-            else:
-                print(json.dumps(events, indent=2, default=str))
-        return
-
-    # --- Legacy probe mode (--signals + --time) ---
-    signal_list = list(args.signals) if args.signals else []
-    if not signal_list:
-        signal_list = ['clk', 'rst_n', 'mode', 'valid_in', 'valid_out', 'result']
-
-    probe_time = snap_time if snap_time else info['max_time_ps']
-    legacy_probe(session, signal_list, probe_time, args.json)
+            violations = session.check_axi_protocol(args.channel)
+            payload = {"mode": f"axi-{args.channel}", "count": len(violations),
+                       "violations": violations[: args.limit]}
+        text = f"{payload['count']} violation(s) in {payload['mode']}\n" + "\n".join(
+            f"  {v.get('time_ns')}ns  {v.get('type')}  {v.get('description', '')}"
+            for v in payload["violations"])
+        _emit(payload, text, args.text)
+    finally:
+        session.unload()
+    return 0
 
 
-if __name__ == '__main__':
-    main()
+def cmd_clock(args) -> int:
+    session = _open(args)
+    try:
+        payload = session.analyze_clock(
+            session.resolve_signal(args.signal) if args.signal else None)
+        text = (f"{payload['signal']}\n"
+                f"period {payload['period_ns']}ns  frequency {payload['frequency_mhz']}MHz  "
+                f"duty {payload['duty_cycle_pct']}%\n"
+                f"rising {payload['rising_edges']} falling {payload['falling_edges']}  "
+                f"gated periods {payload['gated_periods']}  jitter {payload['max_jitter_ns']}ns")
+        _emit(payload, text, args.text)
+    finally:
+        session.unload()
+    return 0
+
+
+def cmd_activity(args) -> int:
+    session = _open(args)
+    try:
+        payload = session.signal_activity_stats(module=args.module, top_n=args.top)
+        busiest = payload.get("most_active") or []
+        lines = [f"{payload['total_signals']} signals, {payload['total_changes']} changes, "
+                 f"{payload['dead_signal_count']} never changed"]
+        for row in busiest[: args.top]:
+            lines.append(f"  {row['changes']:>8}  {row['name']}")
+        if payload.get("dead_signals"):
+            lines.append("  never changed (first few): "
+                         + ", ".join(payload["dead_signals"][:5]))
+        _emit(payload, "\n".join(lines), args.text)
+    finally:
+        session.unload()
+    return 0
+
+
+def cmd_ascii(args) -> int:
+    session = _open(args)
+    try:
+        names = [session.resolve_signal(s) or s for s in args.signal]
+        info = session.info()
+        start = coerce_time_to_ps(args.from_time) if args.from_time else 0
+        end = coerce_time_to_ps(args.to_time) if args.to_time else info["max_time_ps"]
+        drawing = session.render_ascii(names, start, end, width=args.width)
+        payload = {"from_ns": _ns(start), "to_ns": _ns(end), "drawing": drawing}
+        _emit(payload, drawing, args.text)  # a drawing is text; --text prints it bare
+    finally:
+        session.unload()
+    return 0
+
+
+def cmd_diff(args) -> int:
+    if not args.other:
+        session = _open(args)
+        try:
+            if not args.from_time or not args.to_time:
+                raise ValueError("diff needs --other FILE, or --from/--to for a time diff")
+            t1 = coerce_time_to_ps(args.from_time)
+            t2 = coerce_time_to_ps(args.to_time)
+            names = [session.resolve_signal(s) or s for s in args.signal] or None
+            changes = session.value_diff_between_times(t1, t2, names)
+            payload = {"from_ns": _ns(t1), "to_ns": _ns(t2), "changes": changes}
+            text = f"{len(changes)} signals changed between {_ns(t1)}ns and {_ns(t2)}ns\n" + "\n".join(
+                f"  {c['name']}  {_val(c.get('value_at_t1', {}))} -> {_val(c.get('value_at_t2', {}))}"
+                f"  (first change at {c.get('first_change_time_ns')}ns)"
+                for c in changes)
+            _emit(payload, text, args.text)
+        finally:
+            session.unload()
+        return 0
+
+    left = _open(args)
+    right = WaveformSession(args.other, use_cache=not args.no_cache,
+                            backend=None if args.backend == "auto" else args.backend)
+    try:
+        payload = _compare_sessions(left, right, args.signal, args.limit, args.match)
+        lines = [f"compared {payload['compared_signals']} common signals, "
+                 f"{payload['divergences']} diverge"]
+        for d in payload["details"]:
+            lines.append(f"  {d['signal']}  first diff at {_ns(d['time_ps'])}ns: "
+                         f"{d.get('left')} vs {d.get('right')}")
+        _emit(payload, "\n".join(lines), args.text)
+    finally:
+        left.unload()
+        right.unload()
+    return 0
+
+
+def _compare_sessions(left: WaveformSession, right: WaveformSession,
+                      wanted: Optional[List[str]], limit: int,
+                      pattern: Optional[str]) -> Dict[str, Any]:
+    """First divergence per signal between two waveforms."""
+    common = sorted(set(left.list_signals_names()) & set(right.list_signals_names()))
+    if pattern:
+        common = [n for n in common if pattern.lower() in n.lower()]
+    if wanted:
+        resolved = [left.resolve_signal(w) or w for w in wanted]
+        keep = set(common)
+        common = [n for n in resolved if n in keep]
+    diffs: List[Dict[str, Any]] = []
+    for name in common:
+        first = left.first_divergence(name, right)
+        if first:
+            diffs.append(first)
+            if len(diffs) >= limit:
+                break
+    return {"compared_signals": len(common), "divergences": len(diffs), "details": diffs}
+
+
+# ---------------------------------------------------------------------------
+# Parser
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="wf.py",
+        description="Waveform debugging for agents: VCD/FSDB queries, AXI transactions, clocks.",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    d = sub.add_parser("doctor", help="report the readers available on this machine")
+    d.add_argument("--dump-api", action="store_true", help="dump the full NPI API surface")
+    d.add_argument("--sample", help="also time opening this file")
+    d.add_argument("--text", action="store_true", help="human-readable output instead of JSON")
+    d.set_defaults(func=cmd_doctor)
+
+    s = sub.add_parser("info", help="file summary: signals, time range, timescale")
+    _add_common(s)
+    s.set_defaults(func=cmd_info)
+
+    s = sub.add_parser("signals", help="list or search signals")
+    _add_common(s)
+    s.add_argument("--match", help="name pattern")
+    s.add_argument("--mode", default="auto",
+                   choices=["auto", "exact", "suffix", "contains", "regex"])
+    s.add_argument("--module", help="restrict to a scope")
+    s.add_argument("--limit", type=int, default=50, help="max rows (0 = all)")
+    s.add_argument("--keep-constants", action="store_true",
+                   help="keep parameters/constants when filtering by --match")
+    s.set_defaults(func=cmd_signals)
+
+    s = sub.add_parser("value", help="signal value at a time, or its full change list")
+    _add_common(s)
+    s.add_argument("--signal", nargs="+", required=True)
+    s.add_argument("--at", nargs="*", help="times, e.g. 100ns 1.2us")
+    s.add_argument("--all", action="store_true", help="return every change instead of a snapshot")
+    s.add_argument("--limit", type=int, default=200, help="max changes per signal with --all")
+    s.set_defaults(func=cmd_value)
+
+    s = sub.add_parser("watch", help="changes of several signals around a trigger")
+    _add_common(s)
+    s.add_argument("--signal", nargs="+", required=True)
+    s.add_argument("--trigger", help="signal whose change anchors the window")
+    s.add_argument("--window", nargs="+", metavar=("START", "END"),
+                   help="window as START END or START-END, e.g. 100ns 300ns")
+    s.add_argument("--max", type=int, default=10)
+    s.add_argument("--trigger-on", default="first", choices=["first", "any"])
+    s.set_defaults(func=cmd_watch)
+
+    s = sub.add_parser("edges", help="rising/falling edges of one signal")
+    _add_common(s)
+    s.add_argument("--signal", required=True)
+    s.add_argument("--edge", default="both", choices=["both", "rising", "falling"])
+    s.add_argument("--from", dest="from_time", help="window start, e.g. 100ns")
+    s.add_argument("--to", dest="to_time", help="window end")
+    s.add_argument("--window", nargs="+", metavar=("START", "END"),
+                   help="window as START END or START-END")
+    s.add_argument("--scan", type=int, default=20000, help="edges to scan before filtering")
+    s.add_argument("--limit", type=int, default=50)
+    s.set_defaults(func=cmd_edges)
+
+    s = sub.add_parser("transactions", help="valid-ready transactions, optionally folded into bursts")
+    _add_common(s)
+    s.add_argument("--valid", required=True)
+    s.add_argument("--ready")
+    s.add_argument("--data", nargs="*", default=[])
+    s.add_argument("--max", type=int, default=20)
+    s.add_argument("--burst", action="store_true", help="group beats into bursts and add stats")
+    s.set_defaults(func=cmd_transactions)
+
+    s = sub.add_parser("axi", help="AXI channel analysis: AW+W+B / AR+R correlation")
+    _add_common(s)
+    s.add_argument("--channel", default="all", choices=["write", "read", "all"])
+    s.add_argument("--prefix", help="analyze one channel by prefix, e.g. aw")
+    s.add_argument("--max", type=int, default=50)
+    s.set_defaults(func=cmd_axi)
+
+    s = sub.add_parser("protocol", help="protocol checks: AXI channel rules or valid-ready handshake")
+    _add_common(s)
+    s.add_argument("--channel", default="write", choices=["write", "read"])
+    s.add_argument("--valid")
+    s.add_argument("--ready")
+    s.add_argument("--limit", type=int, default=20)
+    s.set_defaults(func=cmd_protocol)
+
+    s = sub.add_parser("clock", help="clock period, frequency, duty cycle, gating")
+    _add_common(s)
+    s.add_argument("--signal")
+    s.set_defaults(func=cmd_clock)
+
+    s = sub.add_parser("activity", help="signal activity ranking and dead-signal list")
+    _add_common(s)
+    s.add_argument("--module")
+    s.add_argument("--top", type=int, default=20)
+    s.set_defaults(func=cmd_activity)
+
+    s = sub.add_parser("ascii", help="ASCII waveform sketch of a time window")
+    _add_common(s)
+    s.add_argument("--signal", nargs="+", required=True)
+    s.add_argument("--from", dest="from_time")
+    s.add_argument("--to", dest="to_time")
+    s.add_argument("--width", type=int, default=100)
+    s.set_defaults(func=cmd_ascii)
+
+    s = sub.add_parser("diff", help="compare two waveforms, or one signal between two times")
+    _add_common(s)
+    s.add_argument("--other", help="second waveform file")
+    s.add_argument("--signal", nargs="*", default=[])
+    s.add_argument("--from", dest="from_time")
+    s.add_argument("--to", dest="to_time")
+    s.add_argument("--match", help="only compare signals containing this substring")
+    s.add_argument("--limit", type=int, default=10)
+    s.set_defaults(func=cmd_diff)
+
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except FileNotFoundError as exc:
+        print(json.dumps({"error": "file_not_found", "detail": str(exc)}), file=sys.stderr)
+        return 2
+    except KeyError as exc:
+        print(json.dumps({"error": "signal_not_found", "detail": str(exc)}), file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        # bad signal name, unparsable time, bad window: the caller's mistake
+        print(json.dumps({"error": "bad_argument", "detail": str(exc)}), file=sys.stderr)
+        return 2
+    except RuntimeError as exc:
+        print(json.dumps({"error": "runtime", "detail": str(exc)}), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

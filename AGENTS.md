@@ -1,99 +1,107 @@
-# waveform_mcp
+# waveform-debug — project rules for agents
 
-MCP Server that lets AI agents read, analyze, and debug VCD/FSDB waveform files from digital circuit simulations. 32 tools over stdio JSON-RPC: signal search, snapshot, edge detection, AXI valid-ready transaction analysis, burst aggregation, AXI write/read channel correlation, protocol compliance checking, clock analysis, signal activity stats, multi-session comparison, dual-waveform diff, signal aliases, ASCII waveform rendering.
+Read this before touching the code. The shape of the project changed in v2.0:
+the deliverable is a **Skill plus a zero-install CLI**, and MCP is an optional
+wrapper on top. Anything that describes "32 MCP tools" is stale.
 
-Repository: [https://github.com/schalkiii/waveform-mcp](https://github.com/schalkiii/waveform-mcp)
+Repository: https://github.com/schalkiii/waveform-mcp
 
-## Run
-
-```
-# MCP Server (stdio, for MCP clients)
-python src/waveform_mcp/server.py
-
-# CLI (manual debugging)
-python src/waveform_mcp/cli.py --vcd waveform.vcd --list-signals
-python src/waveform_mcp/cli.py --vcd waveform.vcd --watch result --time 95000
-python src/waveform_mcp/cli.py --vcd waveform.vcd --transactions valid_out --data result --ready ready_in
-
-# MCP Inspector (web UI)
-mcp dev src/waveform_mcp/server.py
-
-# Install as package (optional)
-pip install -e .              # core only (zero dependencies)
-pip install -e ".[mcp]"      # with MCP SDK
-
-# Tests (run from project root, PYTHONPATH=src)
-$env:PYTHONPATH = "src"
-python tests/test_core.py       # core library tests
-python tests/test_server.py     # MCP stdio communication tests (32 tools)
-python tests/test_e2e.py        # 15-step end-to-end agent workflow test
-python tests/test_real_vcd.py [vcd]  # tests against a real waveform
-```
-
-## Stack
-
-* Python >= 3.10, pure stdlib for core (`src/waveform_mcp/core.py`)
-* MCP SDK 2.x (`mcp[cli]`) for server only — core has zero MCP dependency
-* VCD native streaming parser; FSDB via Verdi `fsdb2vcd` auto-conversion
-* Pickle cache with schema versioning for large file reloads
-* `pyproject.toml` for packaging (src layout, core zero deps, `mcp` optional extra)
-
-## Layout & Conventions
+## What runs where
 
 ```
+python3 wf.py <command> <file> [flags]      # the only interface agents use
+python3 src/waveform_mcp/server.py          # optional MCP front end (stdio)
+ln -s bin/wf ~/bin/wf                       # optional shortcut
+```
+
+Tests (each file inserts `src/` on its own, no PYTHONPATH needed):
+
+```
+python3 tests/test_core.py             # parsing and queries
+python3 tests/test_backends.py         # npi adapter vs vcd backend (fake pynpi)
+python3 tests/test_protocol_checks.py  # protocol rules: true and false positives
+python3 tests/test_e2e.py [--real]     # CLI end to end, optional 22MB dump
+python3 tests/test_server.py           # MCP stdio, 15 tools
+python3 tests/test_real_vcd.py <dump>  # performance and correctness on a real file
+```
+
+## Layout
+
+```
+wf.py                  zero-install entry point
+bin/wf                 sh launcher that resolves its own symlink
 src/waveform_mcp/
-  __init__.py         Package init (version, public API exports)
-  core.py             Core library: WaveformSession class, all parsing/analysis
-  server.py           MCP Server: 32 @server.tool wrappers, thin layer over core
-  cli.py              CLI: backward-compatible, adds --transactions/--ascii/--cache
-tests/
-  test_core.py        Core library tests
-  test_server.py      MCP stdio communication tests (32 tools)
-  test_e2e.py         15-step end-to-end agent workflow test
-  test_real_vcd.py    Tests against a real waveform
-  test_waveform.vcd   Synthetic test VCD (8 signals, 1150ps)
-docs/
-  DESIGN.md           Full design doc (architecture, API, roadmap)
-examples/
-  generate_test_vcd.py  Small valid-ready pipeline VCD generator
-pyproject.toml        Packaging metadata (python>=3.10, src layout, core zero deps)
-README.md             Project overview, installation, usage, tool reference
-AGENTS.md             This file — project rules and conventions
+  core.py              WaveformSession — all query logic, no I/O policy
+  model.py             SignalStore — lazy signal materialisation for FSDB
+  backends/vcd.py      VCD parser (stdlib) + fsdb2vcd fallback
+  backends/npi.py      pynpi adapter, every NPI call lives here
+  cli.py               13 subcommands, JSON by default
+  server.py            optional MCP wrapper, 15 tools, thin over the CLI layer
+skills/waveform-debug/ SKILL.md + references/commands.md
+tests/                 five suites plus a fake pynpi package
+docs/DESIGN.md         design and roadmap
 ```
 
-* Code comments in English; user-facing docs in Chinese/English as needed.
-* Time is always in **picoseconds** internally; APIs accept int (ps) or time strings ("100ns", "1.5us") and return ns for display.
-* Signal names support bit-select suffixes (`wdata[31:0]`) in search and resolve.
-* `search_signals` uses 5-level ranked matching: exact > base name > suffix > path component > substring.
-* MCP 2.x stdio uses **newline-delimited JSON**, not Content-Length framing.
-* `SignalChange` uses `__slots__` for memory efficiency (~27% lower peak memory).
-* Pickle cache includes `CACHE_SCHEMA_VERSION`; mismatched caches are automatically invalidated and re-parsed.
-* Edge classification is centralized in `classify_edge(prev, cur)` — rising = non-1→1 (including z/x→1), falling = 1→non-1.
-* AXI write/read correlation uses time-proximity matching to handle unequal channel transaction counts.
-* Protocol data-stability check only flags changes while VALID=1 and READY=0 (not during back-to-back accepted beats).
+## Conventions that must not regress
 
-## Tool Categories (32 tools)
+- **Time is picoseconds everywhere internally.** Inputs accept `int` (ps) or
+  strings (`3200ps`, `1.15ns`, `3.2us`, `-50ps`). Outputs carry both `*_ps` and
+  `*_ns`; the ns value is what a human reads.
+- **Unknown change counts are `None`, never 0.** FSDB signals are lazy, so
+  `len()` is not known until a signal is read; treating it as 0 silently
+  classified live signals as constants.
+- **Every backend must answer identically.** `test_backends.py` feeds the same
+  VCD through the fake NPI adapter and the VCD parser and compares snapshots,
+  edges, transactions and clock stats. A change to one backend needs the other
+  to agree.
+- **Never round a timestamp before scaling.** NPI reports seconds-in-dump-unit
+  as floats (`0.4` ns); `int()` before multiplying by the unit scale was the
+  source of the "everything collapses to t=0" bug. Round only after scaling.
+- **Failures are data, not tracebacks.** The CLI catches `FileNotFoundError`,
+  `KeyError`, `ValueError`, `RuntimeError` and prints one JSON error line to
+  stderr with exit code 2. Never let a stack trace reach the agent.
+- **Protocol checks must be provable both ways.** Every rule needs a case that
+  trips it and a case that must stay silent (`test_protocol_checks.py`). The
+  false-positive history: data changes at the same timestamp as VALID rising
+  belong to the new beat, and pairing the i-th B response with the i-th WLAST
+  invents violations on interleaved bursts.
+- **Transaction data is keyed by the caller's signal names** (`wlast`,
+  `wdata[31:0]`), not by a normalised field name. Look fields up by leaf-name
+  suffix.
+- **One transaction per valid rise.** Back-to-back AXI beats that hold VALID
+  high need `--burst` folding, which groups by the `last` beat.
+- Code comments in English, user-facing docs in Chinese.
 
-1. **Session management (7)**: load_waveform, get_waveform_info, unload_waveform, list_sessions, switch_session, close_session
-2. **Signal browsing & aliases (6)**: set_alias, list_aliases, remove_alias, list_modules, list_signals, search_signals
-3. **Time queries (6)**: snapshot, watch_signals (trigger_on: first/any), next_edge, prev_edge, find_edges
-4. **Transaction analysis (7)**: find_transactions, analyze_axi_channel (burst aggregation), get_transaction_stats, compare_transaction_fields, check_protocol_compliance, analyze_axi_write (AW+W+B correlation), analyze_axi_read (AR+R correlation)
-5. **Protocol & design analysis (3)**: check_axi_protocol (bus-level), analyze_clock (period/freq/duty/jitter), signal_activity_stats (dead signals, top active)
-6. **Value diff (2)**: value_diff_between_times, compare_waveforms (dual-session diff)
-7. **Visualization (1)**: render_ascii_waveform (linear-scan, collision-free time scale)
+## Tool surface
 
-## Current State
+CLI subcommands (13): `doctor`, `info`, `signals`, `value`, `watch`, `edges`,
+`transactions`, `axi`, `protocol`, `clock`, `activity`, `ascii`, `diff`.
 
-* v1.2 complete: 32 tools, VCD + FSDB, multi-session, AXI burst aggregation, AXI write/read channel correlation, bus-level protocol checks, clock analysis, signal activity stats, dual-waveform diff, value diff between times, transaction statistics, signal aliases, time-string inputs, trigger_on any, memory-optimized SignalChange, schema-versioned cache, linear-scan ASCII rendering, src-layout package structure.
-* Verified on synthetic VCD (8 signals) and real AXI2MEM VCD (22MB, 671 signals, 475us) — all 4 test suites pass (core, MCP 32 tools, e2e 15-step, real VCD).
-* MCP Inspector verified: `mcp dev` starts successfully.
-* Performance (22MB VCD, 1.67M changes): clean parse 2.04s, peak memory 173MB (was 237MB), cached resolve 0.0007ms (2160x vs uncached), snapshot(6) 0.056ms (152x).
-* AXI write correlation (real VCD): 11 complete transfers, 5-beat burst correctly correlated (aw->w=20ns, wburst=1910ns, wlast->b=90ns), throughput 35.9 Mbps.
-* Clock analysis (real VCD): 10ns period, 100MHz, 50% duty, 0 jitter, 0 gated periods.
-* Signal activity (real VCD): 671 signals, 1.67M changes, 261 dead signals, most active = clk (200 changes/us).
+MCP tools (15): `load_waveform`, `close_session`, `check_environment`,
+`waveform_info`, `list_signals`, `read_values`, `watch_signals`, `find_edges`,
+`find_transactions`, `analyze_axi`, `check_protocol`, `analyze_clock`,
+`signal_activity`, `render_ascii_wave`, `diff_waveforms`.
 
-## Next Steps
+Adding a capability means: one `WaveformSession` method, one subcommand, one
+MCP tool, one line in `references/commands.md`, and a test.
 
-* Deploy to Cursor or Claude Desktop and verify agent actually calls tools in conversation.
-* v1.3: SHM/FSDB native reader (avoid fsdb2vcd), time-mark bookmarks, FSM state extraction, transaction export to CSV/JSON.
-* v1.4: GUI waveform viewer integration, remote waveform server mode, collaborative annotation.
+## Current state (v2.0)
+
+- Two backends: FSDB through Verdi NPI (lazy, no fsdb2vcd round trip) and VCD
+  through a pure-stdlib parser (Windows / no-Verdi fallback).
+- CLI + Skill is the delivery; MCP optional.
+- Verified on a synthetic 8-signal VCD and the 22MB `axi2mem_tb.vcd`
+  (671 signals, 1.67M changes, 475us, 100MHz clock).
+- The real dump went from 15489 protocol "violations" to 0 after the two
+  false-positive fixes; the synthetic cases prove real violations are still
+  caught.
+- Unverified on a real Verdi machine: the NPI adapter has only run against the
+  fake package. First run on site should be `wf.py doctor --dump-api` and then
+  `test_backends.py` with a real `.fsdb`.
+
+## Roadmap
+
+- v2.1: FSDB open cost measured on site; if a single `wf.py` call pays a large
+  NPI open cost, add a small resident daemon behind the same CLI.
+- v2.2: FSM state extraction, transaction export to CSV/JSON, time bookmarks.
+- Not planned: a GUI viewer, X-propagation tracing — use Verdi for those.

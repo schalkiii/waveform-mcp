@@ -78,6 +78,10 @@ class ParsedVCD:
     date: str = ""
     version: str = ""
     source_path: str = ""
+    source_format: str = "vcd"      # "vcd" | "fsdb"
+    backend: str = "vcd"            # reader that produced this: "vcd" | "npi"
+    backend_handle: Any = None      # kept alive so the reader can be closed
+    notes: List[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -97,7 +101,7 @@ _TIME_UNIT_PS = {
     "fs": 0.001, "ps": 1, "ns": 1000, "us": 1_000_000,
     "ms": 1_000_000_000, "s": 1_000_000_000_000,
 }
-_TIME_STR_RE = re.compile(r'^\s*([0-9]*\.?[0-9]+)\s*(fs|ps|ns|us|µs|ms|s)?\s*$', re.IGNORECASE)
+_TIME_STR_RE = re.compile(r'^\s*([+-]?[0-9]*\.?[0-9]+)\s*(fs|ps|ns|us|µs|ms|s)?\s*$', re.IGNORECASE)
 
 # Pickle cache schema version. Bump whenever the on-disk object layout changes
 # (e.g. SignalChange gained __slots__, ParsedVCD fields added/removed) so old
@@ -117,7 +121,7 @@ def coerce_time_to_ps(value) -> int:
     if isinstance(value, str):
         m = _TIME_STR_RE.match(value)
         if not m:
-            raise ValueError(f"Cannot parse time value: {value!r} (use int ps or '100ns'/'1.5us')")
+            raise ValueError(f"Cannot parse time value: {value!r} (use int ps, '-50ps', or '1.5us')")
         num = float(m.group(1))
         unit = (m.group(2) or "ps").lower()
         if unit == "µs":
@@ -466,7 +470,8 @@ class WaveformSession:
     """
 
     def __init__(self, path: str, cache_dir: Optional[str] = None,
-                 use_cache: bool = True, fsdb2vcd_path: Optional[str] = None):
+                 use_cache: bool = True, fsdb2vcd_path: Optional[str] = None,
+                 backend: Optional[str] = None):
         """Load and parse a waveform file.
 
         Args:
@@ -474,12 +479,14 @@ class WaveformSession:
             cache_dir: Directory for pickle cache (default: .waveform_cache next to file)
             use_cache: Whether to use pickle cache for fast reload
             fsdb2vcd_path: Path to fsdb2vcd (auto-detected if None)
+            backend: Force a reader ("vcd" or "npi"). None = pick automatically.
         """
         self._vcd: Optional[ParsedVCD] = None
         self._path = os.path.abspath(path)
         self._cache_dir = cache_dir
         self._use_cache = use_cache
         self._fsdb2vcd_path = fsdb2vcd_path
+        self._backend_pref = backend
         self._converted_vcd_path: Optional[str] = None
         # Search acceleration: alias cache (short name -> full path) and a
         # base-name index built lazily on first search. Reset on every (re)load.
@@ -512,14 +519,19 @@ class WaveformSession:
         return os.path.join(cache_dir, f"{base}_{file_hash}.pkl")
 
     def _load(self) -> None:
-        """Load waveform: try cache first, then parse."""
+        """Load waveform: try cache first, then open through a backend."""
         # Search index is tied to a specific waveform; reset before (re)load.
         self._alias_cache = {}
         self._base_index = {}
         self._search_indexed = False
 
+        # Only the VCD reader materializes a plain structure that is worth and
+        # safe to pickle. An FSDB opened through Verdi NPI stays live against
+        # Verdi, so caching it would freeze a handle that no longer works.
+        cacheable = Path(self._path).suffix.lower() != ".fsdb"
+
         # Try cache
-        if self._use_cache:
+        if self._use_cache and cacheable:
             cache_path = self._cache_path()
             if os.path.exists(cache_path):
                 try:
@@ -535,18 +547,12 @@ class WaveformSession:
                 except Exception:
                     pass  # Cache corrupted, fall through to parse
 
-        # Determine file type and parse
-        ext = Path(self._path).suffix.lower()
-        if ext == '.fsdb':
-            vcd_path = fsdb_to_vcd(self._path, fsdb2vcd_path=self._fsdb2vcd_path)
-            self._converted_vcd_path = vcd_path
-        else:
-            vcd_path = self._path
-
-        self._vcd = parse_vcd(vcd_path)
+        # Pick a reader: NPI for FSDB when Verdi is present, VCD otherwise.
+        from .backends import open_waveform
+        self._vcd = open_waveform(self._path, prefer=self._backend_pref)
 
         # Save cache
-        if self._use_cache:
+        if self._use_cache and cacheable:
             try:
                 self.save_cache()
             except Exception:
@@ -573,7 +579,15 @@ class WaveformSession:
             os.remove(cache_path)
 
     def unload(self) -> None:
-        """Unload waveform and free memory. Also clean up converted VCD."""
+        """Unload waveform, close the reader, and free memory."""
+        if self._vcd is not None:
+            handle = getattr(self._vcd, "backend_handle", None)
+            close = getattr(handle, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
         self._vcd = None
         if self._converted_vcd_path and os.path.exists(self._converted_vcd_path):
             try:
@@ -596,7 +610,9 @@ class WaveformSession:
         vcd = self._ensure_loaded()
         return {
             "path": self._path,
-            "source_format": "fsdb" if self._converted_vcd_path else "vcd",
+            "source_format": getattr(vcd, "source_format", "vcd"),
+            "backend": getattr(vcd, "backend", "vcd"),
+            "materialized_signals": getattr(vcd.signals, "materialized", lambda: None)(),
             "signal_count": len(vcd.signals),
             "module_count": len(vcd.module_hierarchy),
             "modules_with_signals": len(vcd.modules),
@@ -640,11 +656,118 @@ class WaveformSession:
             results.append({
                 "name": sig,
                 "width": vcd.signal_widths.get(sig, 0),
-                "change_count": len(vcd.signals[sig]),
+                "change_count": self._change_count(vcd, sig),
                 "module": self._signal_module(sig),
             })
 
         return results
+
+    @staticmethod
+    def _change_count(vcd: ParsedVCD, name: str) -> Optional[int]:
+        """Change count for one signal, or None when the reader cannot say.
+
+        VCD knows every count after parsing. FSDB through Verdi NPI only knows
+        a count once that signal has been read, and reading every signal to
+        rank a name search would defeat random access, so None means "unknown"
+        and callers must not treat it as zero.
+        """
+        store = vcd.signals
+        counter = getattr(store, "count", None)
+        if callable(counter):
+            known = counter(name)
+            if known is not None:
+                return known
+        try:
+            return len(store[name])
+        except KeyError:
+            return None
+
+    @classmethod
+    def _is_constant(cls, vcd: ParsedVCD, name: str) -> Optional[bool]:
+        """True/False when the change count is known, None when it is not."""
+        count = cls._change_count(vcd, name)
+        if count is None:
+            return None
+        return count <= 1
+
+    # ------------------------------------------------------------------
+    # Thin query helpers (used by the CLI / Skill front end)
+    # ------------------------------------------------------------------
+
+    def signal_width(self, name: str) -> int:
+        """Bit width of a signal, 0 when unknown."""
+        vcd = self._ensure_loaded()
+        full = self.resolve_signal(name) or name
+        return vcd.signal_widths.get(full, 0)
+
+    def list_signals_names(self) -> List[str]:
+        """All signal full paths, without their metadata."""
+        return list(self._ensure_loaded().signals.keys())
+
+    def change_list(self, name: str, limit: int = 0) -> List[Dict[str, Any]]:
+        """Every value change of one signal, formatted for output.
+
+        limit=0 returns all of them; otherwise the first `limit` entries.
+        """
+        vcd = self._ensure_loaded()
+        full = self.resolve_signal(name) or name
+        if full not in vcd.signals:
+            raise KeyError(f"signal not found: {name}")
+        changes = vcd.signals[full]
+        width = vcd.signal_widths.get(full, 0)
+        view = changes[:limit] if limit else changes
+        out: List[Dict[str, Any]] = []
+        for c in view:
+            item: Dict[str, Any] = {
+                "time_ps": c.time,
+                "time_ns": round(c.time / 1000.0, 4),
+            }
+            item.update(format_signal_value(c.value, width))
+            out.append(item)
+        return out
+
+    def first_divergence(self, name: str,
+                         other: "WaveformSession") -> Optional[Dict[str, Any]]:
+        """Earliest time this session and `other` disagree on one signal.
+
+        Walks both sorted change lists together, so it stops at the first
+        disagreement instead of materializing a full diff.
+        """
+        a = self._ensure_loaded()
+        b = other._ensure_loaded()
+        if name not in a.signals or name not in b.signals:
+            return None
+        ca, cb = a.signals[name], b.signals[name]
+        width = a.signal_widths.get(name, 0) or b.signal_widths.get(name, 0)
+        i = j = 0
+        last_a: Optional[str] = None
+        last_b: Optional[str] = None
+        while i < len(ca) or j < len(cb):
+            ta = ca[i].time if i < len(ca) else None
+            tb = cb[j].time if j < len(cb) else None
+            if tb is None or (ta is not None and ta < tb):
+                t = ta
+                last_a = ca[i].value
+                i += 1
+            elif ta is None or tb < ta:
+                t = tb
+                last_b = cb[j].value
+                j += 1
+            else:
+                t = ta
+                last_a = ca[i].value
+                last_b = cb[j].value
+                i += 1
+                j += 1
+            if last_a != last_b:
+                return {
+                    "signal": name,
+                    "time_ps": t,
+                    "time_ns": round((t or 0) / 1000.0, 4),
+                    "left": format_signal_value(last_a, width),
+                    "right": format_signal_value(last_b, width),
+                }
+        return None
 
     def _signal_module(self, signal_name: str) -> str:
         """Extract module path from a signal full name."""
@@ -707,7 +830,7 @@ class WaveformSession:
         results = []
 
         def _entry(rank: int, sig: str) -> Tuple[int, int, int, str]:
-            return (rank, -len(vcd.signals[sig]), len(sig), sig)
+            return (rank, -(self._change_count(vcd, sig) or 0), len(sig), sig)
 
         # Rank 0: exact full path (case-sensitive), O(1) dict lookup
         if pattern in vcd.signals:
@@ -770,7 +893,7 @@ class WaveformSession:
         def _filter_constants(sigs: List[str]) -> List[str]:
             if not exclude_constants:
                 return sigs
-            return [s for s in sigs if len(vcd.signals[s]) > 1]
+            return [s for s in sigs if self._is_constant(vcd, s) is not True]
 
         if match_mode == "exact":
             return _filter_constants([s for s in all_signals if s == pattern])
@@ -784,19 +907,19 @@ class WaveformSession:
                 if base.endswith(pattern_lower) or base == pattern_lower:
                     matches.append(s)
             # Sort by change count (desc), then path length (asc)
-            matches.sort(key=lambda s: (-len(vcd.signals[s]), len(s)))
+            matches.sort(key=lambda s: (-(self._change_count(vcd, s) or 0), len(s)))
             return _filter_constants(matches)
 
         if match_mode == "contains":
             matches = [s for s in all_signals if pattern.lower() in s.lower()]
-            matches.sort(key=lambda s: (-len(vcd.signals[s]), len(s)))
+            matches.sort(key=lambda s: (-(self._change_count(vcd, s) or 0), len(s)))
             return _filter_constants(matches)
 
         if match_mode == "regex":
             try:
                 regex = re.compile(pattern, re.IGNORECASE)
                 matches = [s for s in all_signals if regex.search(s)]
-                matches.sort(key=lambda s: (-len(vcd.signals[s]), len(s)))
+                matches.sort(key=lambda s: (-(self._change_count(vcd, s) or 0), len(s)))
                 return _filter_constants(matches)
             except re.error as e:
                 raise ValueError(f"Invalid regex pattern: {e}")
@@ -1366,39 +1489,66 @@ class WaveformSession:
         return result
 
     def aggregate_bursts(self, w_transactions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Aggregate W-channel beats into bursts, grouped by wlast.
+        """Aggregate W-channel beats into bursts, grouped by the WLAST beat.
 
-        A burst starts at the first beat after a wlast=1 beat (or at the first
-        beat overall) and ends at the beat where wlast=1. Beats with no wlast
-        field, or trailing beats without wlast=1, form a final incomplete burst.
+        A burst starts at the first beat after a beat with last=1 and ends at
+        the next one; trailing beats without a last=1 form an incomplete burst
+        that is flagged, because it means the dump never showed the end of the
+        transfer (a testbench that drives WLAST loosely looks like this).
 
         Args:
-            w_transactions: Transaction list from find_transactions (W channel),
-                            each with data containing 'last' and optionally 'strb'.
+            w_transactions: Transaction list from find_transactions (W channel)
+                whose `data` was captured with signals such as wdata/wstrb/wlast.
 
         Returns:
-            List of burst dicts: {index, start_time, end_time, beat_count,
-                                  complete, bytes, data_values, first_strb}
+            List of burst dicts: {index, start_time_ps/ns, end_time_ts/ns,
+            beat_count, complete, bytes, data_values, first_strb, note?}
         """
-        bursts = []
-        current_beats = []
+        vcd = self._ensure_loaded()
 
-        def _flush(beats: List[Dict], complete: bool) -> None:
+        def _field(data: Dict[str, Any], suffix: str) -> Optional[Dict[str, Any]]:
+            """Find one captured field by leaf name: wlast / wlast[0] -> last."""
+            for key, val in (data or {}).items():
+                leaf = key.split(".")[-1].split("[")[0].lower()
+                if leaf == suffix or leaf.endswith(suffix):
+                    return val
+            return None
+
+        # Bytes per beat, used when the dump has no strobe to count.
+        data_width = 0
+        for key in (w_transactions[0]["data"] if w_transactions else {}):
+            leaf = key.split(".")[-1].split("[")[0].lower()
+            if leaf.endswith("data"):
+                full = self.resolve_signal(key) or key
+                data_width = vcd.signal_widths.get(full, 0)
+                break
+        bytes_per_beat = data_width // 8 if data_width else 0
+
+        bursts: List[Dict[str, Any]] = []
+        current: List[Dict[str, Any]] = []
+
+        def _flush(beats: List[Dict[str, Any]], complete: bool) -> None:
             if not beats:
                 return
-            beat_count = len(beats)
             total_bytes = 0
-            data_values = []
+            data_values: List[str] = []
             first_strb = None
+            saw_strb = False
             for b in beats:
-                d = b.get("data", {})
-                if "strb" in d and d["strb"].get("bin"):
-                    total_bytes += d["strb"]["bin"].count('1')
-                if "data" in d:
-                    data_values.append(d["data"].get("hex", d["data"].get("bin", "?")))
-                if first_strb is None and "strb" in d:
-                    first_strb = d["strb"].get("hex", d["strb"].get("bin", "?"))
-            bursts.append({
+                data = b.get("data", {})
+                strb = _field(data, "strb")
+                if strb and strb.get("bin"):
+                    saw_strb = True
+                    total_bytes += strb["bin"].count("1")
+                value = _field(data, "data")
+                if value:
+                    data_values.append(value.get("hex", value.get("bin", "?")))
+                if first_strb is None and strb:
+                    first_strb = strb.get("hex", strb.get("bin", "?"))
+            if not saw_strb and bytes_per_beat:
+                total_bytes = bytes_per_beat * len(beats)
+
+            entry = {
                 "index": len(bursts),
                 "start_time_ps": beats[0]["start_time_ps"],
                 "start_time_ns": beats[0]["start_time_ns"],
@@ -1406,21 +1556,24 @@ class WaveformSession:
                 "end_time_ns": beats[-1]["end_time_ns"],
                 "duration_ps": beats[-1]["end_time_ps"] - beats[0]["start_time_ps"],
                 "duration_ns": (beats[-1]["end_time_ps"] - beats[0]["start_time_ps"]) / 1000.0,
-                "beat_count": beat_count,
+                "beat_count": len(beats),
                 "complete": complete,
                 "bytes": total_bytes,
                 "data_values": data_values,
                 "first_strb": first_strb,
-            })
+            }
+            if not complete:
+                entry["note"] = ("no beat with last=1 closed this burst: check that the "
+                                 "dump carries a WLAST-like signal and that it is captured")
+            bursts.append(entry)
 
         for tx in w_transactions:
-            current_beats.append(tx)
-            last_val = tx.get("data", {}).get("last", {}).get("bin", "")
-            if last_val == "1":
-                _flush(current_beats, complete=True)
-                current_beats = []
-        # Trailing beats without wlast=1 form an incomplete burst
-        _flush(current_beats, complete=False)
+            current.append(tx)
+            last = _field(tx.get("data", {}), "last")
+            if last and last.get("bin") == "1":
+                _flush(current, complete=True)
+                current = []
+        _flush(current, complete=False)
 
         return bursts
 
@@ -1804,6 +1957,9 @@ class WaveformSession:
                         data_idx += 1
                     j = data_idx
                     while j < len(data_changes) and data_changes[j].time < stall_end:
+                        if data_changes[j].time <= stall_start:
+                            j += 1
+                            continue
                         violations.append({
                             "type": "data_stability",
                             "time_ps": data_changes[j].time,
@@ -1816,18 +1972,34 @@ class WaveformSession:
 
         # Check 2: Write response after WLAST
         if channel == "write" and b_sig and wlast_sig:
-            b_txs = self.find_transactions("bvalid", ["bresp"], ready_signal="bready", max_n=100)
-            w_txs = self.find_transactions("wvalid", ["wlast"], ready_signal="wready", max_n=100)
-            wlast_times = [t["end_time_ps"] for t in w_txs if t["data"].get("wlast", {}).get("bin") == "1"]
-            for i, b in enumerate(b_txs):
-                if i < len(wlast_times) and b["start_time_ps"] < wlast_times[i]:
+            b_hs = [t["end_time_ps"] for t in self.find_transactions(
+                "bvalid", [], ready_signal="bready", max_n=200000)]
+            w_last_hs = [
+                t["end_time_ps"] for t in self.find_transactions(
+                    "wvalid", ["wlast"], ready_signal="wready", max_n=200000)
+                if t["data"].get("wlast", {}).get("bin") == "1"]
+
+            # Invariant: a response can only follow a completed write burst, so
+            # at any instant #B handshakes <= #WLAST beats completed so far.
+            # Pairing responses to beats by list index (the old rule) flagged
+            # legal traffic as soon as bursts interleaved.
+            done = 0
+            reported = 0
+            for b_time in b_hs:
+                while done < len(w_last_hs) and w_last_hs[done] <= b_time:
+                    done += 1
+                if done == 0:
                     violations.append({
                         "type": "bresp_before_wlast",
-                        "time_ps": b["start_time_ps"],
-                        "time_ns": b["start_time_ps"] / 1000.0,
-                        "description": f"BVALID asserted before WLAST beat #{i} (response must follow last write beat)",
+                        "time_ps": b_time,
+                        "time_ns": b_time / 1000.0,
+                        "description": ("BVALID accepted a response before any write "
+                                        "burst reached its WLAST beat"),
                         "severity": "error",
                     })
+                    reported += 1
+                    if reported >= 10:
+                        break
 
         # Check 3: Zero-width valid pulses
         for sig_name, label in [(aw_sig, "AWVALID" if channel == "write" else "ARVALID"),
