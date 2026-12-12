@@ -3,14 +3,14 @@ requires = ["setuptools>=64", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "waveform-mcp"
-version = "2.0.0"
-description = "Answer questions about VCD/FSDB simulation dumps from the command line: signal values, edges, AXI/valid-ready transactions, protocol checks, clock stats, dump diff. Ships a Skill for agents and an optional MCP front end."
+name = "waveform-debug"
+version = "3.0.0"
+description = "Ask a VCD/FSDB simulation dump questions from the command line: values, edges, handshakes, X regions, FSM sequences, clock stats, dump diff. Ships as an agent Skill with the code inside it; no install, no server."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.8"
 license = { text = "MIT" }
 authors = [{ name = "schalkiii" }]
-keywords = ["cli", "agent", "skill", "mcp", "vcd", "fsdb", "waveform", "verilog", "digital-circuit", "debug", "axi"]
+keywords = ["vcd", "fsdb", "waveform", "verilog", "debug", "axi", "agent", "skill"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -18,18 +18,10 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
     "Topic :: Software Development :: Debuggers",
 ]
-dependencies = []  # core library (waveform_mcp/core.py) uses only Python stdlib
-
-[project.optional-dependencies]
-mcp = ["mcp[cli]>=2.0,<3.0"]
-dev = ["pytest>=7.0"]
+dependencies = []  # standard library only; FSDB additionally needs Verdi's pynpi on the machine
 
 [project.urls]
 Homepage = "https://github.com/schalkiii/waveform-mcp"
@@ -37,12 +29,13 @@ Repository = "https://github.com/schalkiii/waveform-mcp"
 Issues = "https://github.com/schalkiii/waveform-mcp/issues"
 
 [project.scripts]
-waveform-mcp = "waveform_mcp.server:main"
 wf = "waveform_mcp.cli:main"
-waveform-debug = "waveform_mcp.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "skills/waveform-debug/scripts" }
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["skills/waveform-debug/scripts"]
 
 [tool.setuptools.package-data]
 waveform_mcp = ["*.md"]

@@ -13,6 +13,7 @@ import tempfile
 from pathlib import Path
 from typing import List, Optional
 
+from ..store import SignalChanges
 from ..core import (
     ParsedVCD,
     SignalChange,
@@ -38,12 +39,17 @@ def available() -> bool:
 def parse_vcd(filepath: str) -> ParsedVCD:
     """Parse a VCD file into structured data.
 
-    Optimizations over naive implementation:
-      - Streaming line iteration (no readlines for huge files)
-      - Pre-indexed signal change lists
-      - Module hierarchy extraction
-      - Correct multi-bit vector parsing including x/z
-      - Timescale normalization to ps
+    Two things keep this fast enough for multi-hundred-megabyte dumps:
+
+    - Once `$enddefinitions` is seen, every line goes straight to a body fast
+      path keyed on the first character, instead of falling through the whole
+      header `startswith` chain (that chain costs more than reading the line).
+    - Changes land in `SignalChanges` (parallel arrays, see store.py) rather
+      than one object per change, which keeps the pickle cache small enough to
+      load in a fraction of a parse.
+
+    The header part is a plain, readable section walk: `$date`, `$version`,
+    `$timescale`, `$var`, `$scope`, `$upscope`.
     """
     vcd = ParsedVCD()
     vcd.source_path = os.path.abspath(filepath)
@@ -54,9 +60,45 @@ def parse_vcd(filepath: str) -> ParsedVCD:
     active_section = None  # For multi-line header sections ($date, $version, $timescale)
     section_buffer: List[str] = []
 
+    id_map = vcd.id_to_signal
+    store = vcd.signals
+    ps_per_unit = 1.0
+    in_body = False
+
     with open(filepath, 'r', errors='replace') as f:
         for line in f:
             line = line.rstrip('\n').rstrip('\r')
+
+            # --- Body: time markers and value changes only ---
+            if in_body:
+                head = line[0] if line else ''
+                if head == '#':
+                    try:
+                        current_time = int(int(line[1:]) * ps_per_unit)
+                        if current_time > vcd.max_time:
+                            vcd.max_time = current_time
+                    except ValueError:
+                        pass
+                elif head in '01xXzZ':
+                    # Both "0id" (no space) and "0 id" (with space) resolve to
+                    # the same value/id after stripping, so no branching needed.
+                    id_code = line[1:].strip()
+                    name = id_map.get(id_code)
+                    if name is not None:
+                        store[name].append(current_time, head.lower())
+                elif head == 'b' or head == 'B':
+                    m = _VECTOR_CHANGE_RE.match(line)
+                    if m:
+                        name = id_map.get(m.group(2))
+                        if name is not None:
+                            store[name].append(current_time, m.group(1).lower())
+                elif head == 'r' or head == 'R':
+                    m = _REAL_CHANGE_RE.match(line)
+                    if m:
+                        name = id_map.get(m.group(2))
+                        if name is not None:
+                            store[name].append(current_time, m.group(1))
+                continue
 
             # --- Handle multi-line header sections ---
             if active_section is not None:
@@ -70,6 +112,7 @@ def parse_vcd(filepath: str) -> ParsedVCD:
                         vcd.timescale = content
                         mult, unit = parse_timescale(content)
                         vcd.timescale_ps = timescale_to_ps_multiplier(mult, unit)
+                        ps_per_unit = vcd.timescale_ps
                     active_section = None
                     section_buffer = []
                 else:
@@ -91,6 +134,7 @@ def parse_vcd(filepath: str) -> ParsedVCD:
                     vcd.timescale = raw
                     mult, unit = parse_timescale(raw)
                     vcd.timescale_ps = timescale_to_ps_multiplier(mult, unit)
+                    ps_per_unit = vcd.timescale_ps
                 else:
                     active_section = 'timescale'
                     section_buffer = [rest] if rest else []
@@ -119,10 +163,10 @@ def parse_vcd(filepath: str) -> ParsedVCD:
 
                     vcd.signal_ids[full_name] = id_code
                     # Keep first mapping for shared IDs (Icarus reuse across scopes)
-                    if id_code not in vcd.id_to_signal:
-                        vcd.id_to_signal[id_code] = full_name
+                    if id_code not in id_map:
+                        id_map[id_code] = full_name
                     vcd.signal_widths[full_name] = width
-                    vcd.signals[full_name] = []
+                    store[full_name] = SignalChanges()
 
                     # Register in module hierarchy
                     mod_path = '.'.join(stack) if stack else "(top)"
@@ -142,48 +186,7 @@ def parse_vcd(filepath: str) -> ParsedVCD:
                 if stack:
                     stack.pop()
             elif line.startswith('$enddefinitions'):
-                pass
-
-            # --- Time markers ---
-            elif line.startswith('#'):
-                try:
-                    raw_time = int(line[1:])
-                    current_time = int(raw_time * vcd.timescale_ps)
-                    if current_time > vcd.max_time:
-                        vcd.max_time = current_time
-                except ValueError:
-                    pass
-
-            # --- Value changes: single bit (0/1/x/z + id) ---
-            elif line and line[0] in ('0', '1', 'x', 'z', 'X', 'Z'):
-                # Both "0id" (no space) and "0 id" (with space) resolve to the
-                # same value/id after stripping, so no branching is needed.
-                val = line[0]
-                id_code = line[1:].strip()
-
-                if id_code and id_code in vcd.id_to_signal:
-                    signal_name = vcd.id_to_signal[id_code]
-                    vcd.signals[signal_name].append(SignalChange(current_time, val.lower()))
-
-            # --- Value changes: vector (b/B prefix) ---
-            if line.startswith('b') or line.startswith('B'):
-                m = _VECTOR_CHANGE_RE.match(line)
-                if m:
-                    value = m.group(1).lower()
-                    id_code = m.group(2)
-                    if id_code in vcd.id_to_signal:
-                        signal_name = vcd.id_to_signal[id_code]
-                        vcd.signals[signal_name].append(SignalChange(current_time, value))
-
-            # --- Real value changes (r/R prefix) — rare, store as-is ---
-            elif line.startswith('r') or line.startswith('R'):
-                m = _REAL_CHANGE_RE.match(line)
-                if m:
-                    value = m.group(1)
-                    id_code = m.group(2)
-                    if id_code in vcd.id_to_signal:
-                        signal_name = vcd.id_to_signal[id_code]
-                        vcd.signals[signal_name].append(SignalChange(current_time, value))
+                in_body = True
 
     return vcd
 

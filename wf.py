@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Zero-install entry point: `python wf.py <command> ...`
+"""Repository-root shim: same behaviour as skills/waveform-debug/scripts/wf.py.
 
-Works from a plain checkout (or a copied folder on an isolated network) with
-no pip install: it puts src/ on sys.path and hands over to the CLI.
+Keeps `python wf.py <cmd>` working from the repo root while the real code lives
+inside the skill directory, so the skill stays copy-and-run.
 """
 
 import os
+import runpy
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
-
-from waveform_mcp.cli import main  # noqa: E402
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_SKILL_SCRIPTS = os.path.join(_HERE, "skills", "waveform-debug", "scripts")
+sys.path.insert(0, _SKILL_SCRIPTS)
+sys.argv[0] = os.path.join(_SKILL_SCRIPTS, "wf.py")
 
 if __name__ == "__main__":
-    sys.exit(main())
+    runpy.run_path(sys.argv[0], run_name="__main__")

@@ -26,7 +26,7 @@ from . import backends
 
 COMMANDS = [
     "doctor", "info", "signals", "value", "watch", "edges", "transactions",
-    "axi", "protocol", "clock", "activity", "ascii", "diff",
+    "x", "fsm", "axi", "protocol", "clock", "activity", "ascii", "diff",
 ]
 
 
@@ -271,24 +271,93 @@ def cmd_transactions(args) -> int:
         ready = (session.resolve_signal(args.ready) or args.ready) if args.ready else None
         data = [session.resolve_signal(d) or d for d in (args.data or [])]
         txs = session.find_transactions(valid, data, ready_signal=ready, max_n=args.max)
+
         payload: Dict[str, Any] = {
             "valid": valid, "ready": ready, "count": len(txs), "transactions": txs,
         }
+        lines = [f"{len(txs)} transactions on {valid}"
+                 + (f" acked by {ready}" if ready else "")]
+        for tx in txs:
+            captured = "  ".join(f"{k.split('.')[-1]}={_val(v)}"
+                                 for k, v in tx["data"].items())
+            lines.append(f"  [{tx['index']}] {tx['start_time_ns']}ns -> "
+                         f"{tx['end_time_ns']}ns ({tx['duration_ns']}ns) "
+                         f"complete={tx['complete']}  {captured}")
+
+        if ready:
+            from . import analysis
+            stalls = analysis.stall_windows(session, valid, ready, limit=args.max)
+            payload["stalls"] = stalls
+            payload["stall_count"] = len(stalls)
+            waits = [s["wait_ns"] for s in stalls if s.get("wait_ns")]
+            if stalls:
+                lines.append(f"  {len(stalls)} wait window(s), longest "
+                             f"{max(waits) if waits else None}ns, first at "
+                             f"{stalls[0]['start_time_ns']}ns")
+
         if args.burst:
+            from . import analysis
             payload["bursts"] = session.aggregate_bursts(txs)
             payload["stats"] = session.transaction_stats(txs)
+            payload["burst_stats"] = analysis.burst_stats(payload["bursts"])
+            bs = payload["burst_stats"]
+            lines.append(f"  {bs['count']} bursts, beats min/avg/max = "
+                         f"{bs.get('beats_min')}/{bs.get('beats_avg')}/{bs.get('beats_max')}, "
+                         f"bytes total {bs.get('bytes_total')}")
 
-        lines = [f"{len(txs)} transactions on {valid}"
-                 + (f" (ready {ready})" if ready else "")]
-        for tx in txs:
-            captured = "  ".join(f"{k.split('.')[-1]}={_val(v)}" for k, v in tx["data"].items())
-            lines.append(f"  [{tx['index']}] {tx['start_time_ns']}ns -> {tx['end_time_ns']}ns "
-                         f"({tx['duration_ns']}ns) complete={tx['complete']}  {captured}")
-        if args.burst:
-            st = payload["stats"]
-            lines.append(f"  burst length min/avg/max = "
-                         f"{st.get('beat_min')}/{st.get('beat_avg')}/{st.get('beat_max')} beats, "
-                         f"gap avg {st.get('gap_avg_ns')}ns")
+        _emit(payload, "\n".join(lines), args.text)
+    finally:
+        session.unload()
+    return 0
+
+
+def cmd_x(args) -> int:
+    """Where a signal (or every signal) holds X/Z instead of a known value."""
+    from . import analysis
+
+    session = _open(args)
+    try:
+        if args.all or not args.signal:
+            payload = analysis.x_scan(session, limit=args.limit, max_signals=args.max)
+            lines = [f"{payload['signals_with_x']} signal(s) held X/Z "
+                     f"(scanned {payload['scanned_signals']})"]
+            for hit in payload["hits"][: args.max]:
+                first = hit["regions"][0]
+                lines.append(f"  {hit['first_time_ns']:>10}ns  {hit['signal']}  "
+                             f"({hit['region_count']} region(s), first value "
+                             f"{first['value_at_start']})")
+            if not payload["hits"]:
+                lines = ["no signal ever held X/Z in this dump"]
+        else:
+            names = [session.resolve_signal(s) or s for s in args.signal]
+            regions = []
+            for name in names:
+                regions.extend(analysis.x_regions(session, name, limit=args.limit))
+            payload = {"signal": names, "count": len(regions), "regions": regions}
+            lines = [f"{len(regions)} X/Z region(s)"] + [
+                f"  {r['start_time_ns']}ns -> {r['end_time_ns']}ns "
+                f"({r['duration_ns']}ns)  {r['signal']}  {r['value_at_start']}"
+                for r in regions]
+        _emit(payload, "\n".join(lines), args.text)
+    finally:
+        session.unload()
+    return 0
+
+
+def cmd_fsm(args) -> int:
+    """The value sequence of a state register: state, entry time, dwell time."""
+    from . import analysis
+
+    session = _open(args)
+    try:
+        ignore = [v.strip() for v in (args.ignore or "").split(",") if v.strip()]
+        payload = analysis.fsm_sequence(session, args.signal, limit=args.limit,
+                                        ignore=ignore or ["x"])
+        lines = [f"{payload['signal']} (w={payload['width']}): "
+                 f"{payload['transitions']} transitions, states {payload['states_seen']}"]
+        for step in payload["sequence"]:
+            lines.append(f"  {step['entry_time_ns']:>10}ns  {step['state']:<6} "
+                         f"dwell {step['dwell_ns']}ns")
         _emit(payload, "\n".join(lines), args.text)
     finally:
         session.unload()
@@ -517,14 +586,33 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--limit", type=int, default=50)
     s.set_defaults(func=cmd_edges)
 
-    s = sub.add_parser("transactions", help="valid-ready transactions, optionally folded into bursts")
+    s = sub.add_parser("transactions", help="ready/valid beats: start, end, duration, captured data")
     _add_common(s)
-    s.add_argument("--valid", required=True)
-    s.add_argument("--ready")
+    s.add_argument("--valid", "--req", dest="valid", required=True,
+                   help="request/valid signal (any name; also --req)")
+    s.add_argument("--ready", "--ack", dest="ready",
+                   help="accept/ready signal (any name; also --ack)")
     s.add_argument("--data", nargs="*", default=[])
     s.add_argument("--max", type=int, default=20)
-    s.add_argument("--burst", action="store_true", help="group beats into bursts and add stats")
+    s.add_argument("--burst", action="store_true",
+                   help="fold beats into bursts by the last-beat signal and add stats")
     s.set_defaults(func=cmd_transactions)
+
+    s = sub.add_parser("x", help="where signals hold X/Z instead of a known value")
+    _add_common(s)
+    s.add_argument("--signal", nargs="*", help="signals to inspect; omit with --all")
+    s.add_argument("--all", action="store_true", help="scan every signal in the dump")
+    s.add_argument("--limit", type=int, default=20, help="regions kept per signal")
+    s.add_argument("--max", type=int, default=50, help="max signals reported with --all")
+    s.set_defaults(func=cmd_x)
+
+    s = sub.add_parser("fsm", help="state register sequence with dwell times")
+    _add_common(s)
+    s.add_argument("--signal", required=True, help="state register (any width)")
+    s.add_argument("--limit", type=int, default=200)
+    s.add_argument("--ignore", default="x",
+                   help="comma-separated state labels to skip (default: x)")
+    s.set_defaults(func=cmd_fsm)
 
     s = sub.add_parser("axi", help="AXI channel analysis: AW+W+B / AR+R correlation")
     _add_common(s)

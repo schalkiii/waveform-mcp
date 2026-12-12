@@ -17,7 +17,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-WF = os.path.join(ROOT, "wf.py")
+WF = os.path.join(ROOT, "skills", "waveform-debug", "scripts", "wf.py")
 SYNTH = os.path.join(HERE, "test_waveform.vcd")
 REAL = r"D:\workspace\axi2mem\sim\axi2mem_tb.vcd"
 

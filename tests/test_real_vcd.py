@@ -14,7 +14,7 @@ import json
 # Make the package importable from a plain checkout
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
-sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "skills", "waveform-debug", "scripts"))
 
 from waveform_mcp.core import WaveformSession
 

@@ -3,8 +3,8 @@
 Core library for waveform debugging — VCD/FSDB parsing, querying,
 transaction analysis, and ASCII rendering.
 
-This module is transport-agnostic: it can be used by an MCP Server,
-a CLI, or any other Python code. No MCP dependencies here.
+This module is transport-agnostic: the CLI uses it directly, and any other
+Python code can too. No CLI or I/O policy lives here.
 
 Design principles:
   - Stateful: parse once, query many times via WaveformSession
@@ -106,7 +106,7 @@ _TIME_STR_RE = re.compile(r'^\s*([+-]?[0-9]*\.?[0-9]+)\s*(fs|ps|ns|us|µs|ms|s)?
 # Pickle cache schema version. Bump whenever the on-disk object layout changes
 # (e.g. SignalChange gained __slots__, ParsedVCD fields added/removed) so old
 # caches are automatically invalidated instead of producing corrupt reads.
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 3
 
 
 def coerce_time_to_ps(value) -> int:
