@@ -40,7 +40,7 @@ wf watch dump.fsdb --signal rdata rvalid rready --window 3.1us 3.3us
 几百 ns 的窗口，把相关握手信号一起看。**不要一上来就截 10us 的窗口**，
 ASCII 和事件列表都会糊掉。
 
-### 2.2 手握手卡住
+### 2.2 握手卡住
 
 ```bash
 wf transactions dump.fsdb --req req --ack ack --max 5
